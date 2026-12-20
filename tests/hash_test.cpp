@@ -18,6 +18,10 @@ int main() {
             Position fresh; fresh.setFen(pos.fen());      // key recomputed from scratch
             ++checked;
             if (fresh.pawnKey() != pos.pawnKey()) { ++bad; if (bad < 4) std::cout << "pawn key mismatch: " << pos.fen() << "\n"; }
+            if (fresh.nonPawnKey(WHITE) != pos.nonPawnKey(WHITE)) { ++bad; if (bad < 4) std::cout << "white non-pawn key mismatch: " << pos.fen() << "\n"; }
+            if (fresh.nonPawnKey(BLACK) != pos.nonPawnKey(BLACK)) { ++bad; if (bad < 4) std::cout << "black non-pawn key mismatch: " << pos.fen() << "\n"; }
+            if (fresh.minorKey() != pos.minorKey()) { ++bad; if (bad < 4) std::cout << "minor key mismatch: " << pos.fen() << "\n"; }
+            if (fresh.majorKey() != pos.majorKey()) { ++bad; if (bad < 4) std::cout << "major key mismatch: " << pos.fen() << "\n"; }
             if (fresh.key() != pos.key()) { ++bad; if (bad < 4) std::cout << "key mismatch: " << pos.fen() << "\n"; }
         }
         // unwind everything: keys and FEN must come back exactly
@@ -28,7 +32,11 @@ int main() {
         if (pos.fen() != START_FEN) { ++bad; std::cout << "unmake fen mismatch: " << pos.fen() << "\n"; }
     }
     // null move round trip
-    Position p; Key k0 = p.key(); p.makeNullMove(); p.unmakeNullMove();
-    if (p.key() != k0) ++bad;
+    Position p;
+    Key k0 = p.key(), pk0 = p.pawnKey(), nw0 = p.nonPawnKey(WHITE), nb0 = p.nonPawnKey(BLACK), mn0 = p.minorKey(), mj0 = p.majorKey();
+    p.makeNullMove();
+    if (p.pawnKey() != pk0 || p.nonPawnKey(WHITE) != nw0 || p.nonPawnKey(BLACK) != nb0 || p.minorKey() != mn0 || p.majorKey() != mj0) ++bad;
+    p.unmakeNullMove();
+    if (p.key() != k0 || p.pawnKey() != pk0 || p.nonPawnKey(WHITE) != nw0 || p.nonPawnKey(BLACK) != nb0 || p.minorKey() != mn0 || p.majorKey() != mj0) ++bad;
     std::cout << checked << " positions checked, " << bad << " problems\n";
 }

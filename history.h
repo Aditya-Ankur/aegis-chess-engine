@@ -44,10 +44,11 @@ struct History {
 // What the search remembers about each ply on the current path.
 // The first STACK_OFFSET entries are sentinels so code can always look back 4 plies.
 struct StackEntry {
-    Move            currentMove;   // move being searched at this ply (MOVE_NULL for a null move)
-    Move            excluded;      // move to skip (used by the singular-extension verification search)
+    Move            currentMove;      // move being searched at this ply (MOVE_NULL for a null move)
+    Move            excluded;         // move to skip (used by the singular-extension verification search)
     Piece           movedPiece;
-    int             staticEval;    // static eval at this ply (VALUE_NONE when in check)
-    PieceToHistory* cont;          // continuation-history slice for the move made at this ply
+    int             staticEval;       // static eval at this ply (VALUE_NONE when in check)
+    int             doubleExtensions; // count of double singular extensions on the path to this ply
+    PieceToHistory* cont;             // continuation-history slice for the move made at this ply
 };
 constexpr int STACK_OFFSET = 4;

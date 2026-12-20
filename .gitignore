@@ -1,1 +1,35 @@
-/gen1.bin
+# Local builds, tools and work files
+/.local/
+/build/
+/chess
+/chess-syzygy
+*.exe
+*.o
+*.bak
+__pycache__/
+*.py[cod]
+/config.json
+/tests/bin/
+*.zip
+
+# The training data and checkpoints are local. Keep the Aegis release nets.
+/*.bin
+!/nn.bin
+!/nn_gen0.bin
+!/nn_run4.bin
+!/nn_best_v3.bin
+!/nn_best_distill.bin
+/gen*.stop
+/gen*_progress.log
+/gen*_status.json
+/tests/results-run*.pgn
+/tests/results-run*.epd
+/tests/8moves_v3.pgn
+
+# External Stockfish weights. See sf19/README.md.
+/*.nnue
+
+# Optional Syzygy tables are available from the README or tests/install_syzygy.py.
+/syzygy/
+*.rtbw
+*.rtbz

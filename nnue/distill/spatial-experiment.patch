@@ -1,0 +1,694 @@
+--- a/nnue.cpp
++++ b/nnue.cpp
+@@ -74,7 +74,7 @@
+ // Input-major int16 weights. A contact is an occupied enemy square under
+ // geometric attack. Multiple attackers on the same target count separately.
+ constexpr int QH = 4096;
+-constexpr uint16_t FLAG_THREATS = 4, FLAG_DEEP = 8;
++constexpr uint16_t FLAG_THREATS = 4, FLAG_DEEP = 8, FLAG_SPATIAL = 16;
+ 
+ #ifdef AEGIS_ATTACK_CACHE
+ // Revalidate against the last position actually evaluated by this worker.
+@@ -124,6 +124,7 @@
+ 
+ struct Residual {
+     bool threats = false, deep = false;
++    std::vector<int16_t> spatial;
+     int16_t contacts[72 * 16]{};
+     int16_t w1[32][16]{}, b1[16]{}, w2[16][16]{}, b2[16]{}, readout[16][8]{};
+ #if defined(__AVX512BW__) && defined(__AVX512VNNI__)
+@@ -159,6 +160,14 @@
+         for (auto& row : w2) if (!tensor(row, 16)) return false;
+         if (!tensor(b2, 16)) return false;
+         for (auto& row : readout) if (!tensor(row, OUTPUT_BUCKETS)) return false;
++        if (!spatial.empty()) {
++            if (!tensor(spatial.data(), int(spatial.size()))) return false;
++            // First half is hostile. Fold the original contacts once, including
++            // when all square offsets are zero on transfer from a V3 seed.
++            for (int i = 0; i < 72 * 64; ++i)
++                for (int j = 0; j < 16; ++j)
++                    spatial[i*16+j] += contacts[(i/64)*16+j];
++        }
+ #if defined(__AVX512BW__) && defined(__AVX512VNNI__)
+         static_assert(QH == 1 << 12);
+         for (int i = 0; i < 48; ++i)
+@@ -168,10 +177,28 @@
+         return true;
+     }
+ 
++    template<bool Deep, bool Spatial>
++    inline void addEdge(const Position& pos, int offset, Square target, int bucket,
++                        Color attacker, int32_t* first) const {
++        const Piece victim = pos.pieceOn(target);
++        const int id = offset + type_of(victim) - 1;
++        if constexpr (Spatial) {
++            const int pair = id + 72 * (color_of(victim) == attacker);
++            const int sq = target ^ (56 * attacker);
++            const auto* weights = spatial.data() + (pair * 64 + sq) * 16;
++            for (int j = 0; j < 16; ++j) first[j] += weights[j];
++        } else if constexpr (Deep) {
++            for (int j = 0; j < 16; ++j) first[j] += contacts[id * 16 + j];
++        } else {
++            first[0] += contacts[id * OUTPUT_BUCKETS + bucket];
++        }
++    }
++
+ #ifdef AEGIS_ATTACK_CACHE
+-    template<bool Deep>
++    template<bool Deep, bool Spatial>
+     void project(const AttackCache& cache, const Position& pos, int bucket, int32_t* first) const {
+-        const auto enemies = _mm512_mask_set1_epi64(_mm512_set1_epi64(pos.pieces(BLACK)),
++        const auto enemies = Spatial ? _mm512_set1_epi64(pos.pieces()) :
++            _mm512_mask_set1_epi64(_mm512_set1_epi64(pos.pieces(BLACK)),
+                                                     0xf0, pos.pieces(WHITE));
+         const Bitboard w = pos.pieces(WHITE, PAWN), b = pos.pieces(BLACK, PAWN);
+         const auto other = _mm512_setr_epi64(shift<NORTH_EAST>(w), shift<NORTH_WEST>(w),
+@@ -195,23 +222,18 @@
+             Bitboard hits = targets[i];
+             const int offset = base[(i & 15) ^ (4 * pos.sideToMove())];
+             do {
+-                const int id = offset + type_of(pos.pieceOn(pop_lsb(hits))) - 1;
+-                if constexpr (Deep) {
+-                    for (int j = 0; j < 16; ++j) first[j] += contacts[id * 16 + j];
+-                } else {
+-                    first[0] += contacts[id * OUTPUT_BUCKETS + bucket];
+-                }
++                addEdge<Deep, Spatial>(pos, offset, pop_lsb(hits), bucket, Color((i >> 2) & 1), first);
+             } while (hits);
+         }
+     }
+ #endif
+ 
+-    template<bool Deep>
++    template<bool Deep, bool Spatial = false>
+     int score(const int16_t* us, const int16_t* them, const Position& pos, int bucket, AttackCache* cache) const {
+         int32_t first[16]{};
+ #ifdef AEGIS_ATTACK_CACHE
+         if (threats && cache && refreshAttacks(*cache, pos))
+-            project<Deep>(*cache, pos, bucket, first);
++            project<Deep, Spatial>(*cache, pos, bucket, first);
+         else
+ #else
+         (void)cache;
+@@ -220,15 +242,9 @@
+             for (Color c : {WHITE, BLACK}) {
+                 const int offset = c == pos.sideToMove() ? 0 : 36;
+                 const auto addHits = [&](PieceType pt, Bitboard hits) {
+-                    hits &= pos.pieces(~c);
++                    hits &= Spatial ? pos.pieces() : pos.pieces(~c);
+                     while (hits) {
+-                        const int victim = type_of(pos.pieceOn(pop_lsb(hits))) - 1;
+-                        const int id = offset + (pt - 1) * 6 + victim;
+-                        if constexpr (Deep) {
+-                            for (int j = 0; j < 16; ++j) first[j] += contacts[id * 16 + j];
+-                        } else {
+-                            first[0] += contacts[id * OUTPUT_BUCKETS + bucket];
+-                        }
++                        addEdge<Deep, Spatial>(pos, offset + (pt - 1) * 6, pop_lsb(hits), bucket, c, first);
+                     }
+                 };
+                 // Keep the two pawn directions separate so a forked target counts twice.
+@@ -720,7 +736,8 @@
+     sum /= QA;                                                   // remove one factor QA
+     sum += n.outBias.data()[bucket];
+     if (n.head) {
+-        const int delta = n.head->deep ? n.head->score<true>(accUs, accThem, pos, bucket, cache)
++        const int delta = !n.head->spatial.empty() ? n.head->score<true, true>(accUs, accThem, pos, bucket, cache)
++                          : n.head->deep ? n.head->score<true>(accUs, accThem, pos, bucket, cache)
+                                        : n.head->score<false>(accUs, accThem, pos, bucket, cache);
+         return int((int64_t(sum) + delta) * SCALE / (QA * QB));
+     }
+@@ -778,8 +795,9 @@
+         std::memcpy(&h, rawHeader, sizeof(h));
+         const bool pairwise = (h.flags & FLAG_PAIRWISE) != 0;
+         const bool mirror = (h.flags & FLAG_MIRROR) != 0;
+-        const uint16_t knownFlags = FLAG_PAIRWISE | FLAG_MIRROR | FLAG_THREATS | FLAG_DEEP;
+-        if ((h.flags & ~knownFlags) || v3 != bool(h.flags & (FLAG_THREATS | FLAG_DEEP))) {
++        const uint16_t knownFlags = FLAG_PAIRWISE | FLAG_MIRROR | FLAG_THREATS | FLAG_DEEP | FLAG_SPATIAL;
++        if ((h.flags & ~knownFlags) || v3 != bool(h.flags & (FLAG_THREATS | FLAG_DEEP)) ||
++            ((h.flags & FLAG_SPATIAL) && (!(h.flags & FLAG_THREATS) || !(h.flags & FLAG_DEEP)))) {
+             message = "unsupported NNUE flags " + std::to_string(h.flags);
+             return false;
+         }
+@@ -801,6 +819,7 @@
+             fresh->head = std::make_unique<Residual>();
+             fresh->head->threats = h.flags & FLAG_THREATS;
+             fresh->head->deep = h.flags & FLAG_DEEP;
++            if (h.flags & FLAG_SPATIAL) fresh->head->spatial.resize(2 * 72 * 64 * 16);
+         }
+         fresh->hidden = int(h.hidden);
+         fresh->inputs = int(h.inputs);
+@@ -846,6 +865,7 @@
+                   ", kb " + std::to_string(kb) + (mr ? " mirrored" : "") +
+                   (pw ? ", pairwise" : ", screlu") +
+                   (net->head && net->head->threats ? ", threats" : "") +
++                  (net->head && !net->head->spatial.empty() ? ", spatial" : "") +
+                   (net->head && net->head->deep ? ", deep" : "") + ")";
+     }
+     return true;
+--- a/nnue.h
++++ b/nnue.h
+@@ -8,6 +8,7 @@
+ //
+ //   AEGISNN3 appends a residual branch to V2. Bit 2 enables 72 contact
+ //   counts and bit 3 enables two clipped 16-unit layers (see nnue/v3.md).
++//   Bit 4 adds square-specific attack and defense offsets to both (see nnue/distill).
+ //   AEGISNN2 (king-bucketed, runtime HIDDEN):
+ //     (768 * KING_BUCKETS) inputs per perspective with optional horizontal king mirroring
+ //     -> HIDDEN (512/768/1024/1536, or any multiple of 16; multiple of 32 for pairwise)
+--- a/tests/run_tests.sh
++++ b/tests/run_tests.sh
+@@ -28,11 +28,13 @@
+     echo "== nnue_test (v1, v2, v3 + mid-run net switch) =="
+     "$PY" nnue/make_random_net.py "$OUT/random_v3.bin" --v3 --hidden 1024 --seed 23 >/dev/null
+     "$PY" nnue/check_net.py --engine ./chess --net "$OUT/random_v3.bin" --epd tests/sweetspot_50.epd
++    "$PY" nnue/make_random_net.py "$OUT/random_v3_spatial.bin" --v3 --spatial --hidden 1024 --seed 31 >/dev/null
++    "$PY" nnue/check_net.py --engine ./chess --net "$OUT/random_v3_spatial.bin" --epd tests/sweetspot_50.epd
+     "$PY" nnue/make_random_net.py "$OUT/random_v1_$HIDDEN.bin" "$HIDDEN" >/dev/null
+     "$PY" nnue/make_random_net.py "$OUT/random_v2_screlu_1024.bin" --v2 --hidden 1024 --arch screlu --seed 7 >/dev/null
+     "$PY" nnue/make_random_net.py "$OUT/random_v2_pairwise_1024.bin" --v2 --hidden 1024 --arch pairwise --seed 11 >/dev/null
+     g++ -std=c++17 -O2 -march=native -DNNUE_HIDDEN="$HIDDEN" -I. tests/nnue_test.cpp bitboard.cpp position.cpp movegen.cpp nnue.cpp -o "$OUT/nnue_test"
+-    "$OUT/nnue_test" "$OUT/random_v1_$HIDDEN.bin" "$OUT/random_v2_screlu_1024.bin" "$OUT/random_v2_pairwise_1024.bin" "$OUT/random_v3.bin" "$OUT/random_v1_$HIDDEN.bin"
++    "$OUT/nnue_test" "$OUT/random_v1_$HIDDEN.bin" "$OUT/random_v2_screlu_1024.bin" "$OUT/random_v2_pairwise_1024.bin" "$OUT/random_v3.bin" "$OUT/random_v3_spatial.bin" "$OUT/random_v1_$HIDDEN.bin"
+ else
+     echo "== nnue_test skipped (numpy not installed) =="
+ fi
+--- a/tests/run_tests.ps1
++++ b/tests/run_tests.ps1
+@@ -48,6 +48,9 @@
+     if ($hasNumpy) {
+         Write-Host "== nnue_test (v1, v2, v3 + mid-run net switch) =="
+         $randV3 = Join-Path $OutDir "random_v3.bin"
++        $randSpatial = Join-Path $OutDir "random_v3_spatial.bin"
++        & $Py nnue/make_random_net.py $randSpatial --v3 --spatial --hidden 1024 --seed 31 | Out-Null
++        if ($LASTEXITCODE -ne 0) { throw "make_random_net.py spatial failed" }
+         & $Py nnue/make_random_net.py $randV3 --v3 --hidden 1024 --seed 23 | Out-Null
+         if ($LASTEXITCODE -ne 0) { throw "make_random_net.py v3 failed" }
+         $randV1 = Join-Path $OutDir "random_v1_$Hidden.bin"
+@@ -63,7 +66,7 @@
+         $nnueExe = Join-Path $OutDir "nnue_test.exe"
+         & $Cxx -std=c++17 -O2 -march=native "-DNNUE_HIDDEN=$Hidden" -I. tests/nnue_test.cpp bitboard.cpp position.cpp movegen.cpp nnue.cpp -o $nnueExe
+         if ($LASTEXITCODE -ne 0) { throw "compile failed for nnue_test" }
+-        & $nnueExe $randV1 $randV2S $randV2P $randV3 $randV1
++        & $nnueExe $randV1 $randV2S $randV2P $randV3 $randSpatial $randV1
+         if ($LASTEXITCODE -ne 0) { throw "nnue_test failed" }
+ 
+         Write-Host "== check_net.py parity (v2 screlu & pairwise on sweetspot_50.epd) =="
+@@ -73,6 +76,8 @@
+         if ($LASTEXITCODE -ne 0) { throw "check_net.py v2 pairwise failed" }
+         & $Py nnue/check_net.py --engine $Binary --net $randV3 --epd tests/sweetspot_50.epd
+         if ($LASTEXITCODE -ne 0) { throw "check_net.py v3 failed" }
++        & $Py nnue/check_net.py --engine $Binary --net $randSpatial --epd tests/sweetspot_50.epd
++        if ($LASTEXITCODE -ne 0) { throw "check_net.py spatial failed" }
+ 
+         if (Test-Path "nn.bin") {
+             Write-Host "== nn.bin parity check (sweetspot_50.epd) =="
+--- a/tests/training_test.py
++++ b/tests/training_test.py
+@@ -24,6 +24,19 @@
+ 
+ 
+ class TrainingTest(unittest.TestCase):
++    def test_score_loss(self):
++        rows = torch.tensor(np.frombuffer(example(0, 1200, 2) + example(1, 1200, 2),
++                                          np.uint8).reshape(-1, 32))
++        gold = torch.tensor([3., -3.])
++        pred = torch.tensor([2., -2.], requires_grad=True)
++        plain = train.distill_loss(pred, gold.sigmoid(), rows, 2, 0)
++        mixed = train.distill_loss(pred, gold.sigmoid(), rows, 2, .05)
++        torch.testing.assert_close(mixed-plain, torch.full((2,), .025))
++        self.assertEqual(train.distill_loss(gold, gold.sigmoid(), rows, 2, .05).sum().item(), 0)
++        mixed.sum().backward()
++        self.assertLess(pred.grad[0], 0)
++        self.assertGreater(pred.grad[1], 0)
++
+     def test_contacts(self):
+         # Two white pawns attack d5. The rook on a1 cannot see past a4.
+         pieces = [(0, 0, 3), (4, 0, 5), (24, 0, 0), (26, 0, 0), (28, 0, 0),
+@@ -41,6 +54,40 @@
+         rows = torch.tensor(np.frombuffer(raw, np.uint8).reshape(-1, 32))
+         decoder = train.SparseDecoder(torch.device("cpu"), 3, 8, True, 1., 400, True)
+         np.testing.assert_array_equal(decoder(rows)[-2].numpy(), [white, np.roll(white, 36)])
++        ids, offsets = train.SparseDecoder(torch.device("cpu"), 3, 8, False, 1., 400,
++                                           True, True)(rows)[-2]
++        for stm, edges in enumerate(ids.tensor_split(offsets[1:])):
++            self.assertCountEqual(edges.tolist(), list(fmt.spatial_indices(pieces, stm)))
++        self.assertIn((72 + 18) * 64 + 24, ids.tolist())  # rook defends a4
++        self.assertEqual(ids.tolist().count(4 * 64 + 35), 2)
++
++    def test_spatial_transfer(self):
++        cpu = torch.device("cpu")
++        raw = b''.join(struct.pack("<Q16shBB4x", (1<<4)|(1<<54)|(1<<63),
++                                   bytes([5, 13]), 100, 2, stm) for stm in (0, 1))
++        rows = torch.tensor(np.frombuffer(raw, np.uint8).reshape(-1, 32))
++        seed = train.SparseNet(6144, 32, threats=True, deep=True)
++        net = train.quantized_model(seed, 3, 8, False, False)
++        model = train.SparseNet(6144, 32, threats=True, deep=True, spatial=True, qat=True)
++        cfg = dict(version=3, hidden=32, king_buckets=8, mirror=False, pairwise=False,
++                   threats=True, deep=True, spatial=True)
++        x = train.SparseDecoder(cpu, 3, 8, False, 1., 400, True, True)(rows)[:-1]
++        with tempfile.TemporaryDirectory() as tmp:
++            p = Path(tmp)/'transfer.bin'
++            fmt.write_net(p, net)
++            expanded = train.initialize_from_net(model, p, cfg)
++            self.assertFalse(expanded.head['spatial'].any())
++            with torch.no_grad():
++                model.head["readout"].fill_(.1)
++                model.head["spatial"].fill_(.05)
++                model.head["w2"].fill_(.02)
++            model(*x).sum().backward()
++            self.assertTrue(model.head['spatial'].grad.abs().sum() > 0)
++            fmt.write_net(p, train.quantized_model(model, 3, 8, False, False))
++            loaded = fmt.read_net(p)
++            refs = [fmt.evaluate_quantized(loaded,r['pieces'],r['stm'])
++                    for r in map(fmt.decode_record,rows.numpy())]
++            self.assertEqual(train.quantized_predictor(loaded,cpu)(*x).tolist(), refs)
+ 
+     def test_v3_heads(self):
+         torch.manual_seed(19)
+@@ -204,6 +251,12 @@
+         self.assertFalse(set(tr.tolist()) & set(val.tolist()))
+         rows[val, 26] = 0
+         self.assertEqual(train.source_split(rows, manifest, 20, 9, cpu)[2], scales)
++        # Teacher scores already share native Aegis units. Game outcomes must
++        # never recalibrate one shard independently of the other two.
++        tr2, val2, scales2 = train.source_split(rows, manifest, 20, 9, cpu, fixed_scale=400)
++        self.assertEqual(scales2, [400, 400])
++        torch.testing.assert_close(tr2, tr)
++        torch.testing.assert_close(val2, val)
+ 
+ 
+ if __name__ == "__main__":
+--- a/nnue/make_random_net.py
++++ b/nnue/make_random_net.py
+@@ -23,7 +23,10 @@
+ ap.add_argument("--king-buckets", type=int, default=KING_BUCKETS_V2)
+ ap.add_argument("--no-mirror", action="store_true")
+ ap.add_argument("--seed", type=int, default=5)
++ap.add_argument("--spatial", action="store_true")
+ args = ap.parse_args()
++if args.spatial and not args.v3:
++    ap.error("--spatial requires --v3")
+ 
+ H = args.legacy_hidden if args.legacy_hidden is not None else args.hidden
+ rng = np.random.default_rng(args.seed)
+@@ -40,7 +43,7 @@
+         rng.normal(0, 0.35, (OUTPUT_BUCKETS, out_in)),
+         rng.normal(0, 0.1, OUTPUT_BUCKETS),
+         version=3 if args.v3 else 2,
+-        head={k: rng.uniform(-0.2, 0.2, shape) for k, shape in head_shapes(args.v3, args.v3).items()},
++        head={k: rng.uniform(-0.2, 0.2, shape) for k, shape in head_shapes(args.v3, args.v3, args.spatial).items()},
+         king_buckets=kb,
+         mirror=mirror,
+         pairwise=pairwise,
+--- a/nnue/nnue_format.py
++++ b/nnue/nnue_format.py
+@@ -34,17 +34,22 @@
+ FLAG_MIRROR = 1 << 1
+ FLAG_THREATS = 1 << 2
+ FLAG_DEEP = 1 << 3
++FLAG_SPATIAL = 1 << 4
+ QH = 4096
+ CONTACTS = 72
+ 
+ 
+-def head_shapes(threats, deep):
++def head_shapes(threats, deep, spatial=False):
+     """Ordered, input-major int16 tensors appended after the V2 payload."""
+     shapes = {}
+     if threats:
+         shapes["contacts"] = (CONTACTS, 16 if deep else OUTPUT_BUCKETS)
+     if deep:
+         shapes.update(w1=(32, 16), b1=(16,), w2=(16, 16), b2=(16,), readout=(16, OUTPUT_BUCKETS))
++    if spatial:
++        if not (threats and deep):
++            raise ValueError("spatial features require both threats and deep")
++        shapes["spatial"] = (2 * CONTACTS * 64, 16)
+     return shapes
+ 
+ 
+@@ -85,6 +90,17 @@
+                 result[(c ^ stm) * 36 + pt * 6 + victim] += 1
+     return result
+ 
++def spatial_indices(pieces, stm):
++    """Geometric attacks and defenses, target rank oriented for the attacker."""
++    occ = sum(1 << int(s) for s, _, _ in pieces)
++    for a, c, pt in pieces:
++        masks = ATTACK_GEOMETRY[c * 8 + pt, a]
++        for b, color, victim in pieces:
++            if not (int(masks[b]) & occ):
++                pair = (c ^ stm) * 36 + pt * 6 + victim
++                yield (int(c == color) * CONTACTS + pair) * 64 + (b ^ (56 * c))
++
++
+ KING_BUCKETS_V2 = 8
+ # Must match NNUE::KING_BUCKET_LAYOUT_V2 in nnue.h exactly.
+ KING_BUCKET_LAYOUT_V2 = (
+@@ -200,7 +216,8 @@
+         self.head = {} if head is None else head
+         self.threats = "contacts" in self.head
+         self.deep = "w1" in self.head
+-        shapes = head_shapes(self.threats, self.deep)
++        self.spatial = "spatial" in self.head
++        shapes = head_shapes(self.threats, self.deep, self.spatial)
+         if (self.version == 3) != bool(shapes) or self.head.keys() != shapes.keys():
+             raise ValueError("residual tensors and network version do not match")
+         for name, shape in shapes.items():
+@@ -227,6 +244,7 @@
+         elif net.version in (2, 3):
+             flags = (FLAG_PAIRWISE if net.pairwise else 0) | (FLAG_MIRROR if net.mirror else 0)
+             flags |= (FLAG_THREATS if net.threats else 0) | (FLAG_DEEP if net.deep else 0)
++            flags |= FLAG_SPATIAL if net.spatial else 0
+             assert net.king_buckets in (1, KING_BUCKETS_V2)
+             assert net.inputs == BASE_INPUTS * net.king_buckets
+             assert net.hidden % (32 if net.pairwise else 16) == 0
+@@ -239,7 +257,7 @@
+         f.write(np.ascontiguousarray(net.ft_b, dtype="<i2").tobytes())
+         f.write(np.ascontiguousarray(net.out_w, dtype="<i2").tobytes())
+         f.write(np.ascontiguousarray(net.out_b, dtype="<i4").tobytes())
+-        for key in head_shapes(net.threats, net.deep):
++        for key in head_shapes(net.threats, net.deep, net.spatial):
+             f.write(np.ascontiguousarray(net.head[key], dtype="<i2").tobytes())
+ 
+ 
+@@ -257,7 +275,7 @@
+             assert king_buckets in (1, KING_BUCKETS_V2)
+             assert inputs == BASE_INPUTS * king_buckets and buckets == OUTPUT_BUCKETS and (qa, qb, scale) == (QA, QB, SCALE)
+             version = 3 if magic == MAGIC_V3 else 2
+-            if flags & ~15 or bool(flags & (FLAG_THREATS | FLAG_DEEP)) != (version == 3):
++            if flags & ~31 or bool(flags & (FLAG_THREATS | FLAG_DEEP)) != (version == 3) or (flags & FLAG_SPATIAL and version != 3):
+                 raise ValueError("invalid NNUE flags")
+             pairwise = bool(flags & FLAG_PAIRWISE)
+             mirror = bool(flags & FLAG_MIRROR)
+@@ -269,7 +287,7 @@
+         out_w = np.frombuffer(f.read(buckets * out_in * 2), dtype="<i2").reshape(buckets, out_in)
+         out_b = np.frombuffer(f.read(buckets * 4), dtype="<i4")
+         if version == 3:
+-            for name, shape in head_shapes(flags & FLAG_THREATS, flags & FLAG_DEEP).items():
++            for name, shape in head_shapes(flags & FLAG_THREATS, flags & FLAG_DEEP, flags & FLAG_SPATIAL).items():
+                 head[name] = np.frombuffer(f.read(int(np.prod(shape))*2), dtype="<i2").reshape(shape).copy()
+                 if np.any(np.abs(head[name].astype(np.int32)) > 2 * QH):
+                     raise ValueError("residual parameter out of range")
+@@ -324,6 +342,9 @@
+     if net.head:
+         h = net.head
+         extra = threat_counts(pieces, stm) @ h["contacts"] if net.threats else 0
++        if net.spatial:
++            ids = np.fromiter(spatial_indices(pieces, stm), dtype=np.int64)
++            extra += h["spatial"][ids].sum(0, dtype=np.int64)
+         if net.deep:
+             x = np.clip(np.concatenate([us[:16], them[:16]]), 0, QA).astype(np.int64)
+             x = np.clip((x @ h["w1"] + QA * (h["b1"].astype(np.int64) + extra)) // QH, 0, QA)
+--- a/nnue/train.py
++++ b/nnue/train.py
+@@ -102,7 +102,7 @@
+     return train_idx, val_idx
+ 
+ 
+-def source_split(data, manifest, n_val, seed, device):
++def source_split(data, manifest, n_val, seed, device, fixed_scale=None):
+     """Hold out a contiguous tail per file. Leave a gap to limit same-game leakage."""
+     train, val, scales = [], [], []
+     g = torch.Generator().manual_seed(seed)
+@@ -117,7 +117,7 @@
+         train.append(torch.arange(start, stop, dtype=dtype))
+         val.append(torch.arange(split, end, dtype=dtype))
+         sample = torch.randint(start, stop, (min(200_000, stop-start),), generator=g)
+-        scale = fit_target_scale(data, sample, device)
++        scale = fixed_scale if fixed_scale is not None else fit_target_scale(data, sample, device)
+         scales.append(scale)
+         print(f"  {name}: {stop-start:,} train, {end-split:,} val, K={scale:.2f}", flush=True)
+         start = end
+@@ -138,7 +138,8 @@
+ class SparseDecoder:
+     """Decodes 32-byte records on GPU into sparse EmbeddingBag inputs for both perspectives."""
+ 
+-    def __init__(self, device, version, king_buckets, mirror, lam, target_scale, threats=False):
++    def __init__(self, device, version, king_buckets, mirror, lam, target_scale, threats=False, spatial=False):
++        self.spatial = spatial
+         self.dev = device
+         self.version = version
+         self.king_buckets = king_buckets
+@@ -159,6 +160,15 @@
+         between = self.geometry[nib[:, :, None], squares[:, :, None], squares[:, None, :]]
+         hits = (between & occ[:, None, None]) == 0
+         hits &= valid[:, :, None] & valid[:, None, :]
++        if self.spatial:
++            # Row-major nonzero groups edges by board. No dense B x 9216 matrix.
++            board, src, dst = hits.nonzero(as_tuple=True)
++            c = colour[board, src]
++            pair = (c ^ stm[board]) * 36 + pt[board, src] * 6 + pt[board, dst]
++            pair += (c == colour[board, dst]).long() * CONTACTS
++            ids = pair * 64 + (squares[board, dst] ^ (c * 56))
++            counts = hits.sum((1, 2))
++            return ids, counts.cumsum(0) - counts
+         hits &= colour[:, :, None] != colour[:, None, :]
+         index = ((colour ^ stm[:, None]) * 36 + pt * 6)[:, :, None] + pt[:, None, :]
+         # Padding nibbles may be arbitrary. Keep all scatter indices in range.
+@@ -255,9 +265,17 @@
+     return x + ((x.detach() * scale).round() / scale - x.detach())
+ 
+ 
++def spatial_projection(edges, head):
++    # Fold the original hostile contact weights into their 64 square-specific rows.
++    # QH integers and all their sums here fit exactly in float32.
++    hostile, friendly = head["spatial"].chunk(2)
++    table = torch.cat((hostile + head["contacts"].repeat_interleave(64, dim=0), friendly))
++    return nn.functional.embedding_bag(edges[0], table.float(), edges[1], mode="sum")
++
++
+ class SparseNet(nn.Module):
+     def __init__(self, inputs, hidden, pairwise=False, factorized=False, qat=False,
+-                 threats=False, deep=False):
++                 threats=False, deep=False, spatial=False):
+         super().__init__()
+         self.inputs = inputs
+         self.hidden = hidden
+@@ -283,7 +301,7 @@
+         nn.init.normal_(self.out.weight, 0.0, 1.0 / math.sqrt(out_in))
+         nn.init.zeros_(self.out.bias)
+         self.head = nn.ParameterDict()
+-        for key, shape in head_shapes(threats, deep).items():
++        for key, shape in head_shapes(threats, deep, spatial).items():
+             param = nn.Parameter(torch.zeros(shape))
+             if key in ("w1", "w2") or (key == "contacts" and deep):
+                 nn.init.uniform_(param, -0.125, 0.125)
+@@ -301,7 +319,10 @@
+     def residual(self, us, them, contacts):
+         qat = self.training and self.qat
+         h = {k: fake_quant(v, QH) if qat else v for k, v in self.head.items()}
+-        extra = contacts @ h["contacts"] if "contacts" in h else 0
++        if "spatial" in h:
++            extra = spatial_projection(contacts, h)
++        else:
++            extra = contacts @ h["contacts"] if "contacts" in h else 0
+         if "w1" not in h:
+             return extra
+ 
+@@ -372,6 +393,10 @@
+ def initialize_from_net(model, path, config):
+     """Start from an engine export with exactly the same feature map and head."""
+     net = read_net(path)
++    if "spatial" in model.head and not net.spatial and net.threats and net.deep:
++        # Zero offsets preserve the seed exactly, including its integer epoch-zero score.
++        net.head["spatial"] = np.zeros(tuple(model.head["spatial"].shape), dtype=np.int16)
++        net.spatial = True
+     for key, expected in config.items():
+         if getattr(net, key) != expected:
+             raise ValueError(f"{path}: incompatible {key} (expected {expected})")
+@@ -461,7 +486,10 @@
+             def mm(x, weight):
+                 return (x.int().unsqueeze(2) * weight).sum(1)
+ 
+-            extra = mm(contacts, head["contacts"]) if net.threats else 0
++            if net.spatial:
++                extra = spatial_projection(contacts, head).long()
++            else:
++                extra = mm(contacts, head["contacts"]) if net.threats else 0
+             if net.deep:
+                 x = torch.cat((torch.where(black, bc, wc), torch.where(black, wc, bc)), 1)
+                 x = ((mm(x, head["w1"]) + QA * (head["b1"] + extra)) // QH).clamp(0, QA)
+@@ -493,6 +521,17 @@
+     return float(np.mean(diffs)), float(np.max(diffs))
+ 
+ 
++def distill_loss(pred, target, rows, power, score_weight):
++    """Per-board loss. The auxiliary term stays sensitive beyond the sigmoid tails."""
++    pred = pred.float()
++    loss = (pred.sigmoid() - target).abs().pow(power)
++    if score_weight:
++        white = rows[:, 24:26].contiguous().view(torch.int16).flatten().float()
++        teacher = torch.where(rows[:, 27].bool(), -white, white).to(pred.device) / SCALE
++        loss = loss + score_weight * nn.functional.smooth_l1_loss(pred, teacher, reduction="none")
++    return loss
++
++
+ # ------------------------------------------------------------------------------------------ main
+ def main():
+     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+@@ -501,6 +540,7 @@
+     ap.add_argument("--format", choices=("v1", "v2", "v3"), default="v2")
+     ap.add_argument("--threats", action="store_true", help="V3 piece attack counts")
+     ap.add_argument("--deep", action="store_true", help="V3 residual 32 -> 16 -> 16 -> 8 head")
++    ap.add_argument("--spatial", action="store_true", help="V3 target-square attacks and defenses")
+     ap.add_argument("--hidden", type=int, default=1024, help="hidden accumulator size (e.g. 512, 768, 1024, 1536)")
+     ap.add_argument("--arch", choices=("screlu", "pairwise"), default="screlu")
+     ap.add_argument("--king-buckets", type=int, default=KING_BUCKETS_V2, help="1 or 8 (for V2/V3)")
+@@ -531,6 +571,10 @@
+     ap.add_argument("--patience", type=int, default=0, help="stop after N epochs without improvement, 0 disables")
+     ap.add_argument("--validate-quantized", action="store_true",
+                     help="select nn_best.bin by validation loss after integer quantization")
++    ap.add_argument("--score-weight", type=float, default=0.,
++                    help="add smooth L1 in Aegis score units (400 cp per unit) to score-only distillation")
++    ap.add_argument("--teacher-split", action="store_true",
++                    help="separate per-source holdouts, retaining the common Aegis teacher scale")
+     ap.add_argument("--wdl-loss-power", type=float, default=2.0, help="exponent for |sigmoid(out) - target|^p (2.0=MSE, 2.5=SF-style)")
+     ap.add_argument("--val-size", type=int, default=200_000)
+     ap.add_argument("--max-positions", type=int, default=0, help="use only the first N positions (0 = all)")
+@@ -541,6 +585,10 @@
+                     help="also save mid-epoch progress at this interval (0 disables)")
+     ap.add_argument("--seed", type=int, default=1)
+     args = ap.parse_args()
++    if not math.isfinite(args.score_weight) or args.score_weight < 0:
++        ap.error("--score-weight must be finite and nonnegative")
++    if (args.score_weight or args.teacher_split) and (args.lam != 1 or args.target_scale != SCALE or args.fit_scale or args.fit_scale_per_file):
++        ap.error("score distillation requires --lam 1 and uncalibrated Aegis labels at scale 400")
+     if args.anchor_first and not args.fit_scale_per_file:
+         ap.error("--anchor-first requires --fit-scale-per-file")
+     if args.patience < 0 or args.epochs < 1 or args.batch < 1:
+@@ -552,6 +600,8 @@
+         ap.error("keep --init-net outside the run output directory")
+ 
+     version = int(args.format[1])
++    if args.spatial and not (args.threats and args.deep):
++        ap.error("--spatial requires --threats and --deep")
+     if (version == 3) != (args.threats or args.deep):
+         ap.error("use --format v3 with --threats, --deep, or both")
+     king_buckets = 1 if version == 1 else args.king_buckets
+@@ -585,10 +635,11 @@
+         paths += sorted(glob.glob(pattern)) or [pattern]
+     if len(set(map(os.path.realpath, paths))) != len(paths):
+         ap.error("duplicate input file")
+-    if args.fit_scale_per_file and (len(paths) > 256 or args.max_positions):
+-        ap.error("--fit-scale-per-file requires full input files (up to 256)")
++    separate = args.fit_scale_per_file or args.teacher_split
++    if separate and (len(paths) > 256 or args.max_positions):
++        ap.error("per-source holdouts require full input files (up to 256)")
+     print("loading data ...", flush=True)
+-    data, manifest = load_data(paths, data_device, args.max_positions or None, args.fit_scale_per_file)
++    data, manifest = load_data(paths, data_device, args.max_positions or None, separate)
+     n_total = data.shape[0]
+     if n_total < 2:
+         ap.error("need at least two positions")
+@@ -598,7 +649,7 @@
+                            "init_net", "anchor_first", "patience", "save_every", "shuffle_offset")}
+     if args.shuffle_offset:
+         recipe["shuffle_offset"] = args.shuffle_offset
+-    for flag in ("factorized", "qat", "expand_v1", "threats", "deep"):
++    for flag in ("factorized", "qat", "expand_v1", "threats", "deep", "score_weight", "spatial", "teacher_split"):
+         if not recipe[flag]:
+             del recipe[flag]  # unchanged V1/V2 runs can still resume
+     # Preserve resume compatibility with Run 3 when the new options are off.
+@@ -622,8 +673,9 @@
+             sys.exit(f"checkpoint config {cfg} does not match CLI flags")
+ 
+     target_scale = args.target_scale
+-    if args.fit_scale_per_file:
+-        train_idx, val_idx, target_scale = source_split(data, manifest, n_val, args.seed, device)
++    if separate:
++        train_idx, val_idx, target_scale = source_split(data, manifest, n_val, args.seed, device,
++                                                        SCALE if args.teacher_split else None)
+         if args.anchor_first:
+             target_scale = anchored_scales(target_scale, args.target_scale)
+     elif ck is not None and "val_idx" in ck and "train_idx" in ck:
+@@ -640,13 +692,13 @@
+     elif args.fit_scale:
+         target_scale = fit_target_scale(data, train_idx, device)
+ 
+-    decoder = SparseDecoder(device, version, king_buckets, mirror, args.lam, target_scale, args.threats)
+-    model = SparseNet(inputs, args.hidden, pairwise, args.factorized, args.qat, args.threats, args.deep).to(device)
++    decoder = SparseDecoder(device, version, king_buckets, mirror, args.lam, target_scale, args.threats, args.spatial)
++    model = SparseNet(inputs, args.hidden, pairwise, args.factorized, args.qat, args.threats, args.deep, args.spatial).to(device)
+     config = dict(version=version, hidden=args.hidden, king_buckets=king_buckets,
+                   mirror=mirror, pairwise=pairwise)
+     if version == 3:
+-        config.update(threats=args.threats, deep=args.deep)
+-        print(f"V3 threats={args.threats}, deep={args.deep}", flush=True)
++        config.update(threats=args.threats, deep=args.deep, spatial=args.spatial)
++        print(f"V3 threats={args.threats}, deep={args.deep}, spatial={args.spatial}", flush=True)
+     initial = None
+     if args.init_net and ck is None:
+         initializer = expand_v1 if args.expand_v1 else initialize_from_net
+@@ -678,9 +730,8 @@
+         print(f"resumed from epoch {start_epoch}", flush=True)
+ 
+     loss_pow = args.wdl_loss_power
+-    def loss_fn(pred_out, target):
+-        diff = (torch.sigmoid(pred_out.float()) - target).abs()
+-        return (diff ** loss_pow).mean()
++    def loss_fn(pred_out, target, rows):
++        return distill_loss(pred_out, target, rows, loss_pow, args.score_weight)
+ 
+     def lr_at(step):
+         if args.warmup_steps > 0 and step < args.warmup_steps:
+@@ -696,33 +747,37 @@
+         with torch.no_grad():
+             for i in range(0, val_idx.numel(), args.batch):
+                 idx = val_idx[i:i + args.batch].to(data.device)
+-                *features, target = decoder(data[idx])
++                rows = data[idx]
++                *features, target = decoder(rows)
+                 out = model(*features)
+                 if predict:
+-                    float_losses.append((torch.sigmoid(out.float()) - target).abs() ** loss_pow)
++                    float_losses.append(loss_fn(out, target, rows))
+                     cp = predict(*features).float()
+                     cp_errors.append((cp - out.float() * SCALE).abs())
+                     out = cp / SCALE
+-                diff = (torch.sigmoid(out.float()) - target).abs()
+-                losses.append(diff ** loss_pow)
+-                if args.anchor_first:
++                losses.append(loss_fn(out, target, rows))
++                if args.anchor_first or args.teacher_split:
+                     scores.append(out * SCALE)
+         values = torch.cat(losses)
+         if predict:
+             print(f"  float val {torch.cat(float_losses).mean().item():.7f}, "
+                   f"integer val {values.mean().item():.7f}, "
+                   f"export MAE {torch.cat(cp_errors).mean().item():.2f} cp", flush=True)
+-        if args.fit_scale_per_file:
++        if separate:
+             heldout = data[val_idx.to(data.device)].to(device)
+             tags = heldout[:, 28]
+-            if args.anchor_first:
++            if args.anchor_first or args.teacher_split:
+                 white = torch.cat(scores) * (1 - 2 * heldout[:, 27].float())
+                 label = heldout[:, 24:26].contiguous().view(torch.int16).flatten().float()
+                 label *= args.target_scale / decoder.target_scale[tags.long()]
++                if args.teacher_split:
++                    for desc, take in (("within 100 cp", label.abs() <= 100), ("over 300 cp", label.abs() > 300)):
++                        if take.any():
++                            print(f"  teacher {desc} | MAE {(white[take]-label[take]).abs().mean().item():.2f} cp")
+             for j, (name, _, _) in enumerate(manifest):
+                 mask = tags == j
+                 line = f"  {name} val loss {values[mask].mean().item():.7f}"
+-                if args.anchor_first:
++                if args.anchor_first or args.teacher_split:
+                     w, y = white[mask], label[mask]
+                     line += (f" | score MAE {(w-y).abs().mean().item():.1f} cp"
+                              f" | prediction/label RMS {w.square().mean().sqrt().item():.1f}"
+@@ -774,10 +829,11 @@
+             for g in opt.param_groups:
+                 g["lr"] = cur_lr
+             idx = epoch_idx[s * args.batch:(s + 1) * args.batch]
+-            *features, target = decoder(data[idx])
++            rows = data[idx]
++            *features, target = decoder(rows)
+             with torch.autocast(device.type, dtype=torch.float16, enabled=use_amp):
+                 out = model(*features)
+-            loss = loss_fn(out, target)
++            loss = loss_fn(out, target, rows).mean()
+             opt.zero_grad(set_to_none=True)
+             scaler.scale(loss).backward()
+             if args.grad_clip > 0:

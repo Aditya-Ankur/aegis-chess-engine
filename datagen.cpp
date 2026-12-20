@@ -20,17 +20,33 @@
 #include "datagen.h"
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <process.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 #include "eval.h"
 #include "movegen.h"
 #include "nnue.h"
@@ -56,6 +72,10 @@ static_assert(sizeof(Record) == 32, "a record must be exactly 32 bytes");
 struct Options {
     std::string out = "datagen.bin";
     std::string evalFile;                 // empty = classical evaluation
+    std::string statusFile;               // optional live JSON status path
+    std::string logFile;                  // optional live text progress log path
+    std::string stopFile;                 // optional graceful stop trigger file
+    double   intervalSec = 2.0;           // progress reporting interval (seconds)
     uint64_t positions = 30000000;        // stop after (about) this many new records
     int      threads = 1;
     uint64_t nodes = 5000;                // search nodes per move
@@ -74,9 +94,126 @@ void onSignal(int) { g_stop = true; }
 struct Shared {
     std::mutex mtx;
     FILE* out = nullptr;
-    std::atomic<uint64_t> positions{0}, games{0}, whiteWins{0}, draws{0}, blackWins{0};
+    uint64_t bytesWritten = 0;            // guarded by mtx
+    uint64_t flushedBytes = 0;            // guarded by mtx
+    std::atomic<bool> writeError{false};
+    std::atomic<uint64_t> positions{0}, games{0}, discarded{0}, whiteWins{0}, draws{0}, blackWins{0};
     uint64_t target = 0;
 };
+
+int currentPid() {
+#ifdef _WIN32
+    return _getpid();
+#else
+    return int(getpid());
+#endif
+}
+
+std::string jsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += char(c);
+                }
+        }
+    }
+    return out;
+}
+
+std::string formatIsoNow(std::time_t t) {
+    std::tm tmBuf{};
+#ifdef _WIN32
+    localtime_s(&tmBuf, &t);
+#else
+    localtime_r(&t, &tmBuf);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &tmBuf);
+    return buf;
+}
+
+std::string formatClockNow(std::time_t t) {
+    std::tm tmBuf{};
+#ifdef _WIN32
+    localtime_s(&tmBuf, &t);
+#else
+    localtime_r(&t, &tmBuf);
+#endif
+    char buf[16];
+    std::strftime(buf, sizeof(buf), "%H:%M:%S", &tmBuf);
+    return buf;
+}
+
+std::string formatDuration(double sec) {
+    if (!(sec >= 0.0) || sec > 1e8) return "--:--:--";
+    const uint64_t total = uint64_t(std::llround(sec));
+    const uint64_t h = total / 3600;
+    const uint64_t m = (total % 3600) / 60;
+    const uint64_t s = total % 60;
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%02llu:%02llu:%02llu",
+                  (unsigned long long)h, (unsigned long long)m, (unsigned long long)s);
+    return buf;
+}
+
+std::string formatCommas(uint64_t v) {
+    std::string raw = std::to_string(v);
+    std::string out;
+    out.reserve(raw.size() + raw.size() / 3);
+    const size_t n = raw.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (i > 0 && (n - i) % 3 == 0) out += ',';
+        out += raw[i];
+    }
+    return out;
+}
+
+std::string formatBar(double pct, int width = 20) {
+    const double clamped = std::max(0.0, std::min(100.0, pct));
+    const int filled = int(std::llround(clamped / 100.0 * width));
+    std::string bar;
+    bar.reserve(size_t(width));
+    for (int i = 0; i < width; ++i) bar += (i < filled ? '#' : '.');
+    return bar;
+}
+
+bool writeFileAtomic(const std::string& path, const std::string& content) {
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(content.data(), 1, content.size(), f) == content.size()
+                    && std::fflush(f) == 0;
+    const bool closed = std::fclose(f) == 0;
+    if (!ok || !closed) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+#ifdef _WIN32
+    return MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+#endif
+}
+
+bool fileExists(const std::string& path) {
+    if (path.empty()) return false;
+    std::ifstream f(path, std::ios::binary);
+    return bool(f);
+}
 
 Record pack(const Position& pos, int whiteScore) {
     Record r;
@@ -170,11 +307,20 @@ void worker(int id, const Options& opt, Shared& sh) {
         pool.clear();
         recs.clear();
         const int result = playGame(opt, pos, pool, rng, recs);
-        if (result < 0 || recs.empty()) continue;
+        if (result < 0 || recs.empty()) {
+            ++sh.discarded;
+            continue;
+        }
         for (Record& r : recs) r.result = uint8_t(result);
+        const size_t nbytes = recs.size() * sizeof(Record);
         {
             std::lock_guard<std::mutex> lock(sh.mtx);
-            std::fwrite(recs.data(), sizeof(Record), recs.size(), sh.out);
+            if (std::fwrite(recs.data(), sizeof(Record), recs.size(), sh.out) != recs.size()) {
+                sh.writeError = true;
+                g_stop = true;
+                break;
+            }
+            sh.bytesWritten += nbytes;
         }
         sh.positions += recs.size();
         ++sh.games;
@@ -193,6 +339,10 @@ void usage() {
         "  --hash MB           transposition table per thread (default 16)\n"
         "  --randplies N       random opening moves per game (default 8, plus 0 or 1)\n"
         "  --seed S            random seed; use a different one for every run / machine\n"
+        "  --interval SEC      progress update interval in seconds (default 2.0)\n"
+        "  --status FILE       atomically write live JSON status to FILE\n"
+        "  --log FILE          append timestamped progress lines to FILE\n"
+        "  --stop-file FILE    stop gracefully when FILE exists (finishes active games)\n"
         "Stop at any time with Ctrl-C: everything written so far stays valid.\n";
 }
 
@@ -209,6 +359,10 @@ int runDatagen(int argc, char** argv) {
         };
         if      (a == "--out")       opt.out = next();
         else if (a == "--eval")      opt.evalFile = next();
+        else if (a == "--status")    opt.statusFile = next();
+        else if (a == "--log")       opt.logFile = next();
+        else if (a == "--stop-file") opt.stopFile = next();
+        else if (a == "--interval")  opt.intervalSec = std::max(0.5, std::strtod(next(), nullptr));
         else if (a == "--positions") opt.positions = std::strtoull(next(), nullptr, 10);
         else if (a == "--threads")   opt.threads = std::max(1, std::atoi(next()));
         else if (a == "--nodes")     opt.nodes = std::strtoull(next(), nullptr, 10);
@@ -233,37 +387,184 @@ int runDatagen(int argc, char** argv) {
     Shared sh;
     sh.out = std::fopen(opt.out.c_str(), "ab");
     if (!sh.out) { std::cerr << "cannot open " << opt.out << " for writing\n"; return 1; }
+    std::setvbuf(sh.out, nullptr, _IOFBF, 262144);
     sh.target = opt.positions;
+
+    FILE* logFp = nullptr;
+    if (!opt.logFile.empty()) {
+        logFp = std::fopen(opt.logFile.c_str(), "ab");
+        if (!logFp) { std::cerr << "cannot open log file " << opt.logFile << " for writing\n"; std::fclose(sh.out); return 1; }
+    }
+
+    const int pid = currentPid();
+    const std::time_t startWall = std::time(nullptr);
+    const std::string startedAt = formatIsoNow(startWall);
 
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
-    std::cout << "writing to " << opt.out << " (" << existing << " positions already in the file)\n"
-              << "threads " << opt.threads << ", nodes/move " << opt.nodes << ", target " << opt.positions << " new positions\n";
+
+    auto emitHeader = [&](std::ostream& os) {
+        os << "writing to " << opt.out << " (" << formatCommas(existing) << " positions already in the file)\n"
+           << "pid " << pid << ", threads " << opt.threads << ", nodes/move " << opt.nodes
+           << ", hash " << opt.hashMB << " MB/thread, randplies " << opt.randPlies
+           << ", seed " << opt.seed << ", target " << formatCommas(opt.positions)
+           << " new positions, interval " << std::fixed << std::setprecision(1) << opt.intervalSec << " s\n";
+    };
+    emitHeader(std::cout);
+    std::cout << std::flush;
+    if (logFp) {
+        std::ostringstream hdr;
+        emitHeader(hdr);
+        const std::string s = hdr.str();
+        std::fwrite(s.data(), 1, s.size(), logFp);
+        std::fflush(logFp);
+    }
+
+    double emaRate = 0.0;
+    auto report = [&](const char* state, double elapsed, double dtSinceLast, uint64_t deltaPos, bool flushOut) {
+        uint64_t bw = 0, fb = 0;
+        {
+            std::lock_guard<std::mutex> lock(sh.mtx);
+            if (flushOut) {
+                if (std::fflush(sh.out) != 0) { sh.writeError = true; g_stop = true; }
+                else sh.flushedBytes = sh.bytesWritten;
+            }
+            bw = sh.bytesWritten;
+            fb = sh.flushedBytes;
+        }
+        const uint64_t p = sh.positions.load();
+        const uint64_t g = sh.games.load();
+        const uint64_t disc = sh.discarded.load();
+        const uint64_t w = sh.whiteWins.load();
+        const uint64_t d = sh.draws.load();
+        const uint64_t b = sh.blackWins.load();
+
+        const double rateRecent = dtSinceLast > 0.05 ? double(deltaPos) / dtSinceLast : 0.0;
+        const double rateAvg = elapsed > 0.05 ? double(p) / elapsed : 0.0;
+        if (rateRecent > 0.0) emaRate = (emaRate <= 0.0) ? rateRecent : (0.25 * rateRecent + 0.75 * emaRate);
+        const double etaRate = emaRate > 0.0 ? emaRate : rateAvg;
+        const double etaSec = (std::strcmp(state, "running") == 0 && etaRate > 0.0)
+            ? double(sh.target - std::min(p, sh.target)) / etaRate
+            : (std::strcmp(state, "done") == 0 ? 0.0 : -1.0);
+        const double pct = sh.target > 0 ? 100.0 * double(p) / double(sh.target) : 100.0;
+        const double ppg = g > 0 ? double(p) / double(g) : 0.0;
+        const double gpsAvg = elapsed > 0.05 ? double(g) / elapsed : 0.0;
+        const double wPct = g > 0 ? 100.0 * double(w) / double(g) : 0.0;
+        const double dPct = g > 0 ? 100.0 * double(d) / double(g) : 0.0;
+        const double bPct = g > 0 ? 100.0 * double(b) / double(g) : 0.0;
+        const uint64_t fileBytes = existing * sizeof(Record) + bw;
+        const double fileGB = double(fileBytes) / 1e9;
+
+        const std::time_t nowWall = std::time(nullptr);
+        const std::string nowIso = formatIsoNow(nowWall);
+        const std::string nowClock = formatClockNow(nowWall);
+
+        std::ostringstream line;
+        line << "[" << nowClock << "] [" << formatBar(pct, 20) << "] "
+             << std::fixed << std::setprecision(2) << std::setw(6) << pct << "% | "
+             << formatCommas(p) << " / " << formatCommas(sh.target) << " | "
+             << int(std::llround(rateRecent)) << " pos/s (avg " << int(std::llround(rateAvg)) << ") | "
+             << formatCommas(g) << "g (" << std::setprecision(1) << ppg << " p/g, disc " << formatCommas(disc) << ") | "
+             << "W " << wPct << "% D " << dPct << "% B " << bPct << "% | "
+             << std::setprecision(3) << fileGB << " GB | "
+             << "el " << formatDuration(elapsed) << " | ETA " << formatDuration(etaSec);
+        const std::string lineStr = line.str();
+        std::cout << lineStr << std::endl;
+        if (logFp) {
+            std::fwrite(lineStr.data(), 1, lineStr.size(), logFp);
+            std::fputc('\n', logFp);
+            std::fflush(logFp);
+        }
+        if (!opt.statusFile.empty()) {
+            std::ostringstream js;
+            js << std::fixed << std::setprecision(3)
+               << "{\n"
+               << "  \"state\": \"" << state << "\",\n"
+               << "  \"pid\": " << pid << ",\n"
+               << "  \"started_at\": \"" << startedAt << "\",\n"
+               << "  \"updated_at\": \"" << nowIso << "\",\n"
+               << "  \"updated_epoch\": " << (long long)nowWall << ",\n"
+               << "  \"out\": \"" << jsonEscape(opt.out) << "\",\n"
+               << "  \"eval_file\": \"" << jsonEscape(opt.evalFile) << "\",\n"
+               << "  \"positions\": " << p << ",\n"
+               << "  \"target\": " << sh.target << ",\n"
+               << "  \"existing_positions\": " << existing << ",\n"
+               << "  \"total_positions\": " << (existing + p) << ",\n"
+               << "  \"progress_pct\": " << pct << ",\n"
+               << "  \"games\": " << g << ",\n"
+               << "  \"discarded_games\": " << disc << ",\n"
+               << "  \"white_wins\": " << w << ",\n"
+               << "  \"draws\": " << d << ",\n"
+               << "  \"black_wins\": " << b << ",\n"
+               << "  \"draw_pct\": " << dPct << ",\n"
+               << "  \"pos_per_game\": " << ppg << ",\n"
+               << "  \"pos_per_s_recent\": " << rateRecent << ",\n"
+               << "  \"pos_per_s_ema\": " << emaRate << ",\n"
+               << "  \"pos_per_s_avg\": " << rateAvg << ",\n"
+               << "  \"games_per_s_avg\": " << gpsAvg << ",\n"
+               << "  \"elapsed_s\": " << elapsed << ",\n"
+               << "  \"eta_s\": " << etaSec << ",\n"
+               << "  \"bytes_written\": " << bw << ",\n"
+               << "  \"flushed_bytes\": " << fb << ",\n"
+               << "  \"file_bytes\": " << fileBytes << ",\n"
+               << "  \"nodes_per_move\": " << opt.nodes << ",\n"
+               << "  \"threads\": " << opt.threads << ",\n"
+               << "  \"hash_mb\": " << opt.hashMB << ",\n"
+               << "  \"rand_plies\": " << opt.randPlies << ",\n"
+               << "  \"seed\": " << opt.seed << "\n"
+               << "}\n";
+            writeFileAtomic(opt.statusFile, js.str());
+        }
+    };
+
+    const auto t0 = std::chrono::steady_clock::now();
+    report("running", 0.0, 0.0, 0, false);
 
     std::vector<std::thread> threads;
     for (int t = 0; t < opt.threads; ++t) threads.emplace_back(worker, t, std::cref(opt), std::ref(sh));
 
-    const auto t0 = std::chrono::steady_clock::now();
     uint64_t lastPrinted = 0;
     auto lastTime = t0;
+    bool stoppedByFile = false;
     while (!g_stop && sh.positions < sh.target) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        if (!opt.stopFile.empty() && fileExists(opt.stopFile)) {
+            stoppedByFile = true;
+            g_stop = true;
+            std::cout << "stop file detected (" << opt.stopFile << "), finishing active games...\n" << std::flush;
+            break;
+        }
         const auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration<double>(now - lastTime).count() >= 10.0) {
-            const uint64_t p = sh.positions;
-            const double rate = double(p - lastPrinted) / std::chrono::duration<double>(now - lastTime).count();
-            const double eta = rate > 0 ? double(sh.target - std::min(p, sh.target)) / rate / 3600.0 : 0;
-            std::cout << p << " / " << sh.target << " positions, " << sh.games << " games (W " << sh.whiteWins
-                      << " D " << sh.draws << " B " << sh.blackWins << "), " << int(rate) << " pos/s, ETA "
-                      << eta << " h" << std::endl;
-            std::fflush(sh.out);
+        const double dt = std::chrono::duration<double>(now - lastTime).count();
+        if (dt >= opt.intervalSec) {
+            const uint64_t p = sh.positions.load();
+            const double elapsed = std::chrono::duration<double>(now - t0).count();
+            report("running", elapsed, dt, p - lastPrinted, true);
             lastPrinted = p;
             lastTime = now;
         }
     }
     g_stop = true;
     for (auto& t : threads) t.join();
+
+    const auto tEnd = std::chrono::steady_clock::now();
+    const double totalElapsed = std::chrono::duration<double>(tEnd - t0).count();
+    const double lastDt = std::chrono::duration<double>(tEnd - lastTime).count();
+    const uint64_t finalPos = sh.positions.load();
+    const char* finalState = sh.writeError.load() ? "error"
+        : (finalPos >= sh.target && !stoppedByFile ? "done" : "stopped");
+    report(finalState, totalElapsed, lastDt, finalPos - lastPrinted, true);
+
     std::fclose(sh.out);
-    std::cout << "done: " << sh.positions << " new positions from " << sh.games << " games written to " << opt.out << "\n";
+    if (logFp) std::fclose(logFp);
+
+    const std::string doneMsg = std::string(finalState) + ": " + formatCommas(finalPos)
+        + " new positions from " + formatCommas(sh.games.load()) + " games written to "
+        + opt.out + " in " + formatDuration(totalElapsed) + "\n";
+    std::cout << doneMsg << std::flush;
+    if (sh.writeError.load()) {
+        std::cerr << "ERROR: write failure while writing " << opt.out << "\n";
+        return 1;
+    }
     return 0;
 }

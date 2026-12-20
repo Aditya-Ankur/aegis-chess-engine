@@ -13,6 +13,7 @@ MovePicker::MovePicker(const Position& p, Move tt, const Move* killers, const Hi
     : pos(p), hist(h) {
     cont[0] = c[0];
     cont[1] = c[1];
+    cont[2] = c[2];
     killer[0] = killers[0];
     killer[1] = killers[1];
     ttMove = (tt != MOVE_NONE && isPseudoLegal(pos, tt)) ? tt : MOVE_NONE;
@@ -45,7 +46,7 @@ void MovePicker::scoreCaptures(const MoveList& list) {
     }
 }
 
-// Quiet moves: general success of the move + how well it works as a reply to the last two moves.
+// Quiet moves: general success of the move + how well it works as a reply to ply-1, ply-2, ply-4.
 void MovePicker::scoreQuiets(const MoveList& list) {
     cur = end = 0;
     const Color us = pos.sideToMove();
@@ -55,6 +56,7 @@ void MovePicker::scoreQuiets(const MoveList& list) {
         int s = 2 * hist.butterfly[us][from_sq(m)][to];
         if (cont[0]) s += 2 * (*cont[0])[pc][to];
         if (cont[1]) s += (*cont[1])[pc][to];
+        if (cont[2]) s += (*cont[2])[pc][to];
         if (is_promotion(m)) s -= 100000;   // under-promotions: only after everything else
         moves[end++] = {m, s};
     }

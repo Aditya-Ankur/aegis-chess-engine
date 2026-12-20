@@ -23,12 +23,46 @@
 #include "perft.h"
 #include "position.h"
 #include "search.h"
+#ifdef AEGIS_SF19
+#include "sf19/bridge.h"
+#endif
 #include "tt.h"
+#ifdef AEGIS_SYZYGY
+#include <filesystem>
+#include "syzygy.h"
+#endif
 
 namespace {
 
-constexpr const char* ENGINE_NAME   = "Aegis";   // rename freely
+#ifdef AEGIS_SF19
+constexpr const char* ENGINE_NAME = "Aegis + Stockfish 19 NNUE";
+constexpr const char* DEFAULT_EVAL = SFBridge::fileName;
+#elif defined(AEGIS_RUN4)
+#if defined(AEGIS_DISTILL_130M)
+constexpr const char* ENGINE_NAME = "Aegis Distill 130M";
+#elif defined(AEGIS_V3_E4) && defined(AEGIS_SYZYGY)
+constexpr const char* ENGINE_NAME = "Aegis V3 E4 Endgame";
+#elif defined(AEGIS_V3_E4)
+constexpr const char* ENGINE_NAME = "Aegis V3 E4 Fast";
+#elif defined(AEGIS_V3)
+constexpr const char* ENGINE_NAME = "Aegis V3";
+#elif defined(AEGIS_PHASE1)
+constexpr const char* ENGINE_NAME = "Aegis Phase 1";
+#else
+constexpr const char* ENGINE_NAME = "Aegis Run 4";
+#endif
+constexpr const char* DEFAULT_EVAL = "embedded";
+#else
+constexpr const char* ENGINE_NAME = "Aegis";
+constexpr const char* DEFAULT_EVAL = "nn.bin";
+#endif
+#ifdef AEGIS_SF19
+constexpr const char* ENGINE_AUTHOR = "Aegis and the Stockfish developers (NNUE)";
+#elif defined(AEGIS_DISTILL_130M)
+constexpr const char* ENGINE_AUTHOR = "Aegis contributors";
+#else
 constexpr const char* ENGINE_AUTHOR = "you";
+#endif
 
 // IMPORTANT: Position's constructor parses a FEN, which needs the attack tables built by
 // initEngine(). Globals are constructed BEFORE main() runs, so these two must not be plain
@@ -103,10 +137,34 @@ void cmdSetOption(std::istringstream& is) {
     for (const ToggleInfo& t : toggles())
         if (name == t.name) { *t.ptr = (value == "true" || value == "1"); return; }
     if (name == "Hash")                 TT.resize(std::max(1, std::stoi(value)));
+#ifdef AEGIS_SYZYGY
+    else if (name == "SyzygyPath") {
+        Syzygy::configure(value == "none" ? "" : value);
+        TT.clear();
+        theSearcher().clear();
+        std::cout << "info string Syzygy max pieces " << Syzygy::maxPieces << std::endl;
+    }
+#endif
     else if (name == "EvalFile") {
         std::string msg;
+#ifdef AEGIS_SF19
+        stopSearch();
+        if (value == DEFAULT_EVAL) {
+            SFBridge::enabled = true;
+            msg = "using Stockfish 19 NNUE " + value;
+        } else if (value.empty() || value == "none") {
+            SFBridge::enabled = false;
+            NNUE::unload();
+            msg = "network unloaded: using the classical evaluation";
+        } else if (NNUE::loadNetwork(value, msg)) {
+            SFBridge::enabled = false;
+        }
+        TT.clear();
+        theSearcher().clear();
+#else
         if (value.empty() || value == "none") { NNUE::unload(); msg = "network unloaded: using the classical evaluation"; }
         else NNUE::loadNetwork(value, msg);
+#endif
         std::cout << "info string " << msg << std::endl;
     }
     else if (name == "Threads")         theSearcher().setThreads(std::clamp(std::stoi(value), 1, 256));
@@ -154,9 +212,18 @@ void runBench(int depth) {
               << uint64_t(total / std::max(sec, 1e-9)) << std::endl;
 }
 
-void uciLoop() {
+void uciLoop([[maybe_unused]] const char* executable) {
+#ifdef AEGIS_SYZYGY
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto dir = fs::absolute(executable, ec).parent_path() / "syzygy";
+    const std::string defaultPath = !ec && fs::is_directory(dir, ec) ? dir.string() : "<empty>";
+    Syzygy::configure(defaultPath);
+#endif
+#ifndef AEGIS_RUN4
     // Use a network automatically if one called nn.bin sits in the working directory.
     { std::string msg; if (std::ifstream("nn.bin")) { NNUE::loadNetwork("nn.bin", msg); std::cout << "info string " << msg << std::endl; } }
+#endif
     std::string line, cmd;
     while (std::getline(std::cin, line)) {
         std::istringstream is(line);
@@ -167,9 +234,11 @@ void uciLoop() {
                       << "id author " << ENGINE_AUTHOR << "\n"
                       << "option name Hash type spin default 64 min 1 max 65536\n"
                       << "option name Threads type spin default 1 min 1 max 256\n"
-                      << "option name EvalFile type string default nn.bin\n"
-                      << "option name Move Overhead type spin default 10 min 0 max 5000\n"
-;
+                      << "option name EvalFile type string default " << DEFAULT_EVAL << "\n"
+                      << "option name Move Overhead type spin default 10 min 0 max 5000\n";
+#ifdef AEGIS_SYZYGY
+            std::cout << "option name SyzygyPath type string default " << defaultPath << "\n";
+#endif
             for (const ParamInfo& p : tunables())
                 std::cout << "option name " << p.name << " type spin default " << *p.ptr << " min " << p.lo << " max " << p.hi << "\n";
             for (const ToggleInfo& t : toggles())
@@ -197,7 +266,25 @@ void uciLoop() {
         else if (cmd == "d") {
             rootPosition().print();
         } else if (cmd == "eval") {
+#ifdef AEGIS_SYZYGY
+            stopSearch();
+            MoveList legal;
+            generateLegal(rootPosition(), legal);
+            const auto result = Syzygy::probeRoot(rootPosition(), legal);
+            if (result.move != MOVE_NONE)
+                std::cout << "Syzygy (side to move): "
+                          << (result.score > 0 ? "win" : result.score < 0 ? "loss" : "draw")
+                          << ", DTZ " << result.dtz << ", move " << moveToUci(result.move) << std::endl;
+#endif
             std::cout << "classical eval (side to move): " << evaluate(rootPosition()) << " cp" << std::endl;
+#ifdef AEGIS_SF19
+            if (SFBridge::enabled) {
+                int raw = 0;
+                int cp = SFBridge::scratch(rootPosition(), &raw);
+                std::cout << "Stockfish 19 NNUE raw: " << raw << "\n"
+                          << "NNUE eval (side to move): " << cp << " cp" << std::endl;
+            } else
+#endif
             if (NNUE::isLoaded()) std::cout << "NNUE eval (side to move): " << NNUE::evaluateScratch(rootPosition()) << " cp" << std::endl;
         } else if (cmd == "perft") {
             int depth = 5;

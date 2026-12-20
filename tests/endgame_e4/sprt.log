@@ -1,0 +1,68 @@
+--------------------------------------------------
+Results of New vs Old (8192 nodes, 1t, 8MB, endgames.epd):
+Elo: 58.45 +/- 47.99, nElo: 173.72 +/- 139.00
+LOS: 99.28 %, DrawRatio: 66.67 %, PairsRatio: inf
+Games: 24, Wins: 7, Losses: 3, Draws: 14, Points: 14.0 (58.33 %)
+Ptnml(0-2): [0, 0, 8, 4, 0], WL/DD Ratio: 0.60
+LLR: 0.91 (30.8%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (8192 nodes, 1t, 8MB, endgames.epd):
+Elo: 38.76 +/- 33.89, nElo: 131.32 +/- 113.49
+LOS: 98.83 %, DrawRatio: 77.78 %, PairsRatio: inf
+Games: 36, Wins: 9, Losses: 5, Draws: 22, Points: 20.0 (55.56 %)
+Ptnml(0-2): [0, 0, 14, 4, 0], WL/DD Ratio: 0.56
+LLR: 1.06 (35.9%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (8192 nodes, 1t, 8MB, endgames.epd):
+Elo: 24.00 +/- 21.94, nElo: 98.27 +/- 89.41
+LOS: 98.44 %, DrawRatio: 86.21 %, PairsRatio: inf
+Games: 58, Wins: 15, Losses: 11, Draws: 32, Points: 31.0 (53.45 %)
+Ptnml(0-2): [0, 0, 25, 4, 0], WL/DD Ratio: 0.79
+LLR: 1.25 (42.5%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (8192 nodes, 1t, 8MB, endgames.epd):
+Elo: 31.26 +/- 21.12, nElo: 114.90 +/- 77.10
+LOS: 99.83 %, DrawRatio: 82.05 %, PairsRatio: inf
+Games: 78, Wins: 20, Losses: 13, Draws: 45, Points: 42.5 (54.49 %)
+Ptnml(0-2): [0, 0, 32, 7, 0], WL/DD Ratio: 0.68
+LLR: 2.00 (67.9%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (8192 nodes, 1t, 8MB, endgames.epd):
+Elo: 29.02 +/- 18.46, nElo: 109.87 +/- 69.50
+LOS: 99.90 %, DrawRatio: 83.33 %, PairsRatio: inf
+Games: 96, Wins: 23, Losses: 15, Draws: 58, Points: 52.0 (54.17 %)
+Ptnml(0-2): [0, 0, 40, 8, 0], WL/DD Ratio: 0.60
+LLR: 2.35 (79.7%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (8192 nodes, 1t, 8MB, endgames.epd):
+Elo: 23.20 +/- 15.02, nElo: 96.36 +/- 62.16
+LOS: 99.88 %, DrawRatio: 86.67 %, PairsRatio: inf
+Games: 120, Wins: 29, Losses: 21, Draws: 70, Points: 64.0 (53.33 %)
+Ptnml(0-2): [0, 0, 52, 8, 0], WL/DD Ratio: 0.68
+LLR: 2.53 (86.0%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (8192 nodes, 1t, 8MB, endgames.epd):
+Elo: 22.69 +/- 13.87, nElo: 95.15 +/- 57.97
+LOS: 99.94 %, DrawRatio: 86.96 %, PairsRatio: inf
+Games: 138, Wins: 35, Losses: 26, Draws: 77, Points: 73.5 (53.26 %)
+Ptnml(0-2): [0, 0, 60, 9, 0], WL/DD Ratio: 0.76
+LLR: 2.87 (97.5%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (8192 nodes, 1t, 8MB, endgames.epd):
+Elo: 23.51 +/- 13.60, nElo: 97.11 +/- 55.97
+LOS: 99.97 %, DrawRatio: 86.49 %, PairsRatio: inf
+Games: 148, Wins: 38, Losses: 28, Draws: 82, Points: 79.0 (53.38 %)
+Ptnml(0-2): [0, 0, 64, 10, 0], WL/DD Ratio: 0.78
+LLR: 3.15 (107.0%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+SPRT ([0.00, 60.00]) completed - H1 was accepted
+Finished match
+Total Time: 00:00:05 (hours:minutes:seconds)
+RESULT: ACCEPTED - the change is an improvement (+23.5 +/- 13.6 Elo over 148 games, penta [0, 0, 64, 10, 0], LLR +3.15)

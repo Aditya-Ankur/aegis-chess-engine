@@ -1,0 +1,60 @@
+--------------------------------------------------
+Results of New vs Old (1+0.02, 1t, 16MB, Aegis_Competitive_100.epd):
+Elo: inf +/- -nan, nElo: inf +/- -nan
+LOS: 100.00 %, DrawRatio: 0.00 %, PairsRatio: inf
+Games: 2, Wins: 2, Losses: 0, Draws: 0, Points: 2.0 (100.00 %)
+Ptnml(0-2): [0, 0, 0, 0, 1], WL/DD Ratio: -nan
+LLR: 0.16 (5.4%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (1+0.02, 1t, 16MB, Aegis_Competitive_100.epd):
+Elo: 416.56 +/- -nan, nElo: 868.59 +/- 196.58
+LOS: 100.00 %, DrawRatio: 0.00 %, PairsRatio: inf
+Games: 12, Wins: 10, Losses: 0, Draws: 2, Points: 11.0 (91.67 %)
+Ptnml(0-2): [0, 0, 0, 2, 4], WL/DD Ratio: -nan
+LLR: 0.95 (32.2%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (1+0.02, 1t, 16MB, Aegis_Competitive_100.epd):
+Elo: 361.24 +/- -nan, nElo: 557.95 +/- 160.50
+LOS: 100.00 %, DrawRatio: 11.11 %, PairsRatio: inf
+Games: 18, Wins: 14, Losses: 0, Draws: 4, Points: 16.0 (88.89 %)
+Ptnml(0-2): [0, 0, 1, 2, 6], WL/DD Ratio: 0.00
+LLR: 1.42 (48.2%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (1+0.02, 1t, 16MB, Aegis_Competitive_100.epd):
+Elo: 338.04 +/- 228.00, nElo: 549.34 +/- 152.27
+LOS: 100.00 %, DrawRatio: 10.00 %, PairsRatio: inf
+Games: 20, Wins: 15, Losses: 0, Draws: 5, Points: 17.5 (87.50 %)
+Ptnml(0-2): [0, 0, 1, 3, 6], WL/DD Ratio: 0.00
+LLR: 1.58 (53.6%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (1+0.02, 1t, 16MB, Aegis_Competitive_100.epd):
+Elo: 287.14 +/- 135.92, nElo: 464.46 +/- 128.69
+LOS: 100.00 %, DrawRatio: 14.29 %, PairsRatio: inf
+Games: 28, Wins: 20, Losses: 1, Draws: 7, Points: 23.5 (83.93 %)
+Ptnml(0-2): [0, 0, 2, 5, 7], WL/DD Ratio: 1.00
+LLR: 2.21 (75.0%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (1+0.02, 1t, 16MB, Aegis_Competitive_100.epd):
+Elo: 279.59 +/- 117.30, nElo: 439.48 +/- 113.49
+LOS: 100.00 %, DrawRatio: 16.67 %, PairsRatio: inf
+Games: 36, Wins: 26, Losses: 2, Draws: 8, Points: 30.0 (83.33 %)
+Ptnml(0-2): [0, 0, 3, 6, 9], WL/DD Ratio: 2.00
+LLR: 2.84 (96.5%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+--------------------------------------------------
+Results of New vs Old (1+0.02, 1t, 16MB, Aegis_Competitive_100.epd):
+Elo: 290.80 +/- 119.09, nElo: 453.94 +/- 110.47
+LOS: 100.00 %, DrawRatio: 15.79 %, PairsRatio: inf
+Games: 38, Wins: 28, Losses: 2, Draws: 8, Points: 32.0 (84.21 %)
+Ptnml(0-2): [0, 0, 3, 6, 10], WL/DD Ratio: 2.00
+LLR: 3.00 (101.8%) (-2.94, 2.94) [0.00, 60.00]
+--------------------------------------------------
+SPRT ([0.00, 60.00]) completed - H1 was accepted
+Finished match
+Total Time: 00:00:30 (hours:minutes:seconds)
+RESULT: ACCEPTED - the change is an improvement (+290.8 +/- 119.1 Elo over 38 games, penta [0, 0, 3, 6, 10], LLR +3.00)

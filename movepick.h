@@ -20,7 +20,7 @@
 
 class MovePicker {
 public:
-    // Main search node. cont[0] / cont[1] = continuation-history slices of ply-1 / ply-2.
+    // Main search node. cont[0] / cont[1] / cont[2] = continuation-history slices of ply-1 / ply-2 / ply-4.
     MovePicker(const Position& pos, Move ttMove, const Move* killers, const History& hist,
                const PieceToHistory* const* cont);
     // Quiescence node.
@@ -50,7 +50,7 @@ private:
 
     const Position& pos;
     const History&  hist;
-    const PieceToHistory* cont[2] = {nullptr, nullptr};
+    const PieceToHistory* cont[3] = {nullptr, nullptr, nullptr};
     Move  ttMove = MOVE_NONE;
     Move  killer[2] = {MOVE_NONE, MOVE_NONE};
     Stage stage;

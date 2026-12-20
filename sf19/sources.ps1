@@ -1,0 +1,2 @@
+$sfFlags = @("-DAEGIS_SF19", "-DIS_64BIT", "-DUSE_POPCNT", "-DUSE_PEXT", "-DUSE_SSE2", "-DUSE_SSSE3", "-DUSE_SSE41", "-DUSE_AVX2", "-DUSE_AVX512", "-DUSE_VNNI", "-DUSE_AVX512ICL")
+$sfSources = @("sf19/bridge.cpp","sf19/vendor/attacks.cpp","sf19/vendor/bitboard.cpp","sf19/vendor/nnue/network.cpp","sf19/vendor/nnue/nnue_accumulator.cpp","sf19/vendor/nnue/features/full_threats.cpp","sf19/vendor/nnue/features/half_ka_v2_hm.cpp","sf19/vendor/nnue/features/pp_3wide.cpp")

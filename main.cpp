@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #include "movegen.h"
+#include "nnue.h"
 #include "perft.h"
 #include "position.h"
 #include "datagen.h"
@@ -102,11 +103,33 @@ int runSuite(int maxDepth) {
     return failures ? 1 : 0;
 }
 
+#ifdef AEGIS_SF19
+#include "sf19/bridge.h"
+#endif
 int main(int argc, char** argv) {
     initEngine();
-    loadParamFile("params.txt");   // tuned search parameters (written by tests/spsa.py), if present  // must come before any Position is used
+#ifdef AEGIS_RUN4
+    // Tournament builds use the tuned defaults in params.h regardless of the GUI's working directory.
+    initSearchTables();
+    if (argc == 1 || std::string(argv[1]) == "bench") {
+#ifdef AEGIS_SF19
+        const auto path = std::filesystem::absolute(argv[0]).parent_path() / SFBridge::fileName;
+        if (!SFBridge::load(path)) {
+            std::cerr << "Failed to load Stockfish 19 NNUE from " << path << std::endl;
+            return 1;
+        }
+#endif
+        std::string message;
+        if (!NNUE::loadNetwork("embedded", message)) {
+            std::cerr << "Failed to load embedded network: " << message << std::endl;
+            return 1;
+        }
+    }
+#else
+    loadParamFile("params.txt");
+#endif
 
-    if (argc == 1) { uciLoop(); return 0; }          // GUIs start us with no arguments
+    if (argc == 1) { uciLoop(argv[0]); return 0; }   // GUIs start us with no arguments
     std::string cmd = argv[1];
     if (cmd == "datagen") return runDatagen(argc - 2, argv + 2);
     if (cmd == "bench") { runBench(argc > 2 ? std::stoi(argv[2]) : 10); return 0; }

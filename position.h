@@ -38,9 +38,12 @@ struct DirtyPiece {
 // here, one copy per ply. Unmake then just "pops" this stack: no recomputing.
 // ---------------------------------------------------------------------
 struct StateInfo {
-    Key      key;        // Zobrist hash of the position
-    Key      pawnKey;    // hash of the pawn structure only (used by correction history)
-    int      castling;   // castling rights bits (see CastlingRights)
+    Key      key;                   // Zobrist hash of the position
+    Key      pawnKey;               // hash of the pawn structure only (used by correction history)
+    Key      nonPawnKey[COLOR_NB];  // hash of non-pawn pieces per color (including king)
+    Key      minorKey;              // hash of knights, bishops, and kings (both colors)
+    Key      majorKey;              // hash of rooks, queens, and kings (both colors)
+    int      castling;              // castling rights bits (see CastlingRights)
     Square   ep;         // en-passant target square, or SQ_NONE (only set if a capture is possible)
     int      halfmove;   // plies since last capture/pawn move (50-move rule)
     Piece    captured;   // piece captured by the move that LED to this state
@@ -77,6 +80,9 @@ public:
     Color    sideToMove() const        { return stm; }
     Key      key() const               { return st[sp].key; }
     Key      pawnKey() const           { return st[sp].pawnKey; }
+    Key      nonPawnKey(Color c) const { return st[sp].nonPawnKey[c]; }
+    Key      minorKey() const          { return st[sp].minorKey; }
+    Key      majorKey() const          { return st[sp].majorKey; }
     int      castlingRights() const    { return st[sp].castling; }
     Square   epSquare() const          { return st[sp].ep; }
     int      halfmoveClock() const     { return st[sp].halfmove; }

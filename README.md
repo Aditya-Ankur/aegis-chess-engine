@@ -1,70 +1,77 @@
-# Aegis — C++ NNUE Chess Engine
+# Aegis
 
-A UCI chess engine written from scratch in C++17 with bitboard move generation, Lazy SMP alpha-beta search, an AVX2-accelerated quantized SCReLU NNUE evaluation, self-play data generation, and SPRT/SPSA search tuning.
+I built Aegis, a C++17 chess engine, to explore how much playing strength I could gain by changing the neural network while keeping the same search. I tested three builds against Stockfish 19 in Cute Chess.
 
----
+## My approximate Elo estimates
 
-## Benchmarks & Strength
+I use **Stockfish 19 at UCI Elo 3190** as an assumed reference for my three 100-game matches. My Cute Chess summaries don't show the strength settings, so these estimates depend on that assumption. I haven't established an independent rating for any build.
 
-# **~3249 Elo**
+## **≈ 3380 Elo · Aegis + Stockfish 19 NNUE**
 
-Matched in Cute Chess GUI against **Stockfish 19** (`UCI_LimitStrength = true`, `UCI_Elo = 3190`, `1 Thread`, `128 MB Hash`, `60s + 0.6s` / `40/60+0.6` TC) using 50 ECO-balanced openings (`A–E`, `sweetspot_50.epd`, `8` games/opening with colors swapped):
+I paired my Aegis search with Stockfish 19’s pretrained network and NNUE inference code. This was my strongest result at **75/100**.
 
-* **400 games `118 - 52 - 230`, score `0.583`):** `+59.0 +/- 19.8` Elo vs. Stockfish `3190` (*`~3249` Elo** on SF `UCI_Elo` scale, `DrawRatio: 57.5%`)
-* **White `200` games):** `+72 -18 =110` (`63.5%`)
-* **Black `200` games):** `+46 -34 =120` (`53.0%`)
+## **≈ 3277 Elo · Aegis Distill 130M**
 
----
+I trained my own V3 network on 130 million positions using Stockfish 19 as the teacher. I scored **62.5/100** with this build, which runs independently of Stockfish.
 
-## Architecture & Technologies
+## **≈ 3234 Elo · Aegis V3 E4 Endgame**
 
-### 1. Board Representation & Move Generation
-* **Bitboards & Magic Bitboards:** `uint64_t` bitboards with Carry-Rippler magic tables (`RookTable[102400]`, `BishopTable[5248]`) seeded via deterministic `xorshift64*` PRNG, plus precomputed `PawnAttacks`, `KnightAttacks`, `KingAttacks`, `BetweenBB`, and `LineBB`.
-* **Incremental State Stack (`StateInfo`):** 64-entry mailbox + bitboards, incremental Zobrist `key` and `pawnKey`, castling masks, en-passant legality validation, check/pin bitboards, 2-fold/3-fold repetition detection, and `DirtyPiece` tracking (up to 3 changed pieces per move).
-* **Split Pseudo-Legal Generator:** Separate `CAPTURES` (captures + queen promotions) and `QUIETS` generation, check evasion filtering, independent `isPseudoLegal()` validator for TT/killer moves, and `perft` / `divide` verification (`>100 Mnps` on perft).
+I used my original 1,024-unit V3 network from epoch four and added Syzygy endgame probing. I scored **56.5/100** with this build.
 
-### 2. NNUE Evaluation (`AEGISNN1`)
-* **Topology:** `768 -> 512 x 2 -> 8` (`2 x 6 x 64` perspective inputs with vertical rank flip `sq ^ 56` for Black, shared layer-1 accumulator of `512` `int16` values per side, **SCReLU** activation `clamp(x, 0, 1)^2`, and `8` piece-count output buckets).
-* **Quantization:** `QA = 255` (accumulator, clipped at `±1.98`), `QB = 64` (output weights clipped at `|w * QB| <= 127`), `SCALE = 400` centipawns.
-* **Inference:** Lazy per-ply `AccumulatorStack` (updates only when evaluated) with AVX2 SIMD (`_mm256_mullo_epi16` + `_mm256_madd_epi16`) and an exact scalar fallback (`nn.bin`, `803,904` bytes), plus 50-move clock score damping `(200 - min(halfmove, 100)) / 200`).
+## How I estimated the ratings
 
-### 3. Search & Move Ordering
-* **Parallelism & Driver:** Lazy SMP (`ThreadPool`) with depth-skipping helpers, Iterative Deepening, and Aspiration Windows (`AspDelta = 19`).
-* **Transposition Table (`TT`):** Cache-aligned 32-byte clusters of 3 entries, 128-bit index scaling, ply-adjusted mate scores (`MATE = 31000`), and age/depth replacement.
-* **Move Ordering (`MovePicker`):** Staged lazy selection sort (`TT move` → good captures (`SEE >= 0` by `MVV + captureHist`) → `2` killers → quiet moves by `2*butterfly + 2*cont[0] + cont[1]` → bad captures), with gravity-damped history tables (`MAX_HISTORY = 16384`).
-* **Pruning & Extensions:**
-  * Internal Iterative Reduction (`depth >= 4`, no TT move)
-  * Reverse Futility Pruning (`RfpMargin = 87`, `RfpImproving = 64`)
-  * Null-Move Pruning (`NmpBase = 2`, `NmpDepthDiv = 3`, `NmpEvalDiv = 197`)
-  * Late Move Pruning (`LmpBase = 5`), Futility Pruning (`FutBase = 102`, `FutMult = 92`), SEE Pruning (`SeeNoisyMult = 99`, `SeeQuietMult = 58`), and History Pruning (`HistPruneMult = 2935`)
-  * Late Move Reductions (`LmrQuietBase = 73`, `LmrQuietDiv = 227`, `LmrNoisyDiv = 324`, `LmrHistDiv = 8223`)
-  * Singular Extensions (`SingularMult = 2`, multi-cut, and `-1` negative extensions) + Check Extensions
-  * `UseTtPv = true`, `UseCorrHist = true` (`16384`-entry pawn correction history, `±64` cp cap)
-  * `UseProbCut = false`, `UseHistPrune = true`, `UseNodeTM = false` (confirmed via `tests/sprt.py` ablation)
-* **Quiescence Search:** Delta pruning, SEE capture filtering, and losing captures searched when giving check.
+I added each Elo difference reported by Cute Chess to 3190 and rounded to the nearest ten. I counted each draw as half a point. The error bars below describe the match results alone. They exclude uncertainty about the reference rating.
 
----
+| My build against Stockfish 19 | Wins | Losses | Draws | Score | Reported Elo difference |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Aegis + Stockfish 19 NNUE](sf19/results/README.md#cute-chess-at-30--06) | 54 | 4 | 42 | 75.0% | +190.8 ± 52.8 |
+| Aegis Distill 130M | 36 | 11 | 53 | 62.5% | +87.2 ± 47.1 |
+| Aegis V3 E4 Endgame | 30 | 17 | 53 | 56.5% | +44.1 ± 48.6 |
 
-## NNUE Training & Tuning Workflow
+I played the hybrid match at 30 seconds plus 0.6 seconds per move. I don't have the clocks in the other two summaries. I included adjudicated results in all three scores, including five draws I declared manually in the Distill match.
 
-### 1. Data Generation & Training (~90M Positions, ~2.92GB of data Across 2 Generations)
-* **Generation 0 (`nn_gen0.bin`, `803,904` bytes):** Trained on `~30M` quiet self-play positions (`985 MB`, `32` bytes/record) generated with the classical evaluation (`./chess datagen`).
-* **Generation 1 (`gen1.bin` → `nn.bin`, `803,904` bytes):** Generated `60,001,569` quiet positions (`1,920,050,208` bytes / `1.92 GB`, `32` bytes/record) using the gen-0 network (`./chess datagen --eval nn_gen0.bin`), then retrained from scratch to produce `nn.bin`.
-* **Training (`nnue/train.py` on Google Colab GPU):** GPU-resident PyTorch trainer with fp16 AMP, cosine LR decay, and mixed target `lam * sigmoid(score / 400) + (1 - lam) * result`.
-* **Verification:** Checked exact integer parity (`200/200` matches, `0 cp` max diff) with `nnue/check_net.py`.
+### My separate fastchess results
 
-### 2. Search Ablation & SPSA Tuning
-* **Feature toggles (`tests/sprt.py`):** Kept `UseTtPv`, `UseCorrHist`, and `UseHistPrune`; disabled `UseProbCut` and `UseNodeTM`.
-* **SPSA parameter tuning (`tests/spsa.py`):** Tuned all 21 search margins (`spsa_state.json`: `2,178` iterations = `4,356` games) and baked the final values into `params.h` (`params.txt`).
+I also tested the hybrid and Distill builds with Stockfish’s strength limit confirmed at 3190. I used one thread per engine and played each [opening](tests/Aegis_Competitive_100.epd) twice with colors reversed. I kept these shorter matches separate from the estimates above.
 
----
+| My build | Opponent | Clock | Wins | Losses | Draws | Score | Reported Elo difference |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [Hybrid](sf19/results/README.md) | Stockfish 19, UCI 3190 | 4 + 0.08 s | 28 | 7 | 13 | 71.9% | +163.0 ± 77.7 |
+| [Distill 130M](nnue/distill/130m.md) | Stockfish 19, UCI 3190 | 4 + 0.08 s | 20 | 12 | 16 | 58.3% | +58.4 ± 62.5 |
+| [Hybrid](sf19/results/README.md) | V3 E4 Endgame | 1 + 0.02 s | 28 | 2 | 8 | 84.2% | +290.8 ± 119.1 |
 
-## Build & Run
+## How I build and run Aegis
 
-```bash
-g++ -std=c++17 -O3 -march=native -DNDEBUG -DNNUE_HIDDEN=512 -Wall -Wextra -pthread \
-    -o chess.exe main.cpp bitboard.cpp position.cpp movegen.cpp eval.cpp see.cpp \
-    tt.cpp movepick.cpp search.cpp uci.cpp nnue.cpp datagen.cpp params.cpp
-```
----
-I did include `./chess.exe` with `nn.bin` as evalfile in this repository.
+On Windows, I run PowerShell from the repository root with MinGW GCC 15.2. I use a compiler that supports `#embed` and build for the local CPU.
+
+| Build | My PowerShell command | My Cute Chess setup |
+| --- | --- | --- |
+| Aegis + Stockfish 19 NNUE | `.\build.ps1 -SF19` | I [set up the official weights](sf19/README.md) before building and keep `nn-1a298aa575a0.nnue` beside the executable. |
+| Aegis Distill 130M | `.\build.ps1 -Distill` | I keep `EvalFile` set to `embedded` for the trained student. |
+| Aegis V3 E4 Endgame | `.\build.ps1 -V3E4 -Syzygy` | I keep `EvalFile` set to `embedded` for my original V3 network. |
+
+I add each executable as a separate UCI engine in Cute Chess.
+
+### [Download the 3–5 piece Syzygy tablebases (ZIP)](https://codeload.github.com/andygun111/syzygy-3-4-5-piece-tablebases/zip/77385b3d79b6244d3364eae961cd9b9704f75826)
+
+I keep the 290 optional tablebase files separate from the repository. They take about 984 MB after extraction. I extract the ZIP, rename the inner `files` folder to `syzygy`, and put it beside the executable. If I keep the tables elsewhere, I set `SyzygyPath` in Cute Chess to the folder containing the `.rtbw` and `.rtbz` files.
+
+I can also run `python -B tests/install_syzygy.py` from the repository root to download missing tables and verify all 290 files in `syzygy/` against my [SHA-256 manifest](tests/syzygy.sha256). I use these [endgame checks](tests/endgame_e4/README.md) to confirm probing works.
+
+On Linux, I run `make` and then `./chess` from the repository root. I use the original [Aegis network](nn.bin) by default. To switch to V3, I set `EvalFile` to the absolute path of `nn_best_v3.bin`.
+
+## How I built the engine
+
+- **Move generation.** I represent the [position](position.cpp) with bitboards, update Zobrist keys incrementally and use magic bitboards for sliding pieces. I generate [captures and quiet moves](movegen.cpp) in separate stages.
+- **Search.** I use the same [search](search.cpp) in all three builds. I combine iterative deepening, aspiration windows, principal variation search, late move reductions, correction history and Lazy SMP.
+- **Evaluation.** I support AEGISNN1 through AEGISNN3 in my [native evaluator](nnue.cpp). For V3, I added threat features and a residual evaluation branch to a king-bucketed network. In the hybrid, I use an [adapter](sf19/bridge.cpp) to update Stockfish’s evaluator as pieces move and convert its output to Aegis search units.
+- **Training.** I used Aegis self-play and converted Leela Chess Zero T80 positions in my [PyTorch trainer](nnue/train.py). I documented the [V3 architecture](nnue/v3.md), [training audit](nnue/training_audit.md) and conversion details for the [47M](lc0_t80_47m.json) and [23M](lc0_t80_23m.json) datasets. I keep the raw data outside the repository. My notebooks cover [V3 training](nnue/train_v3.ipynb) and [distillation](nnue/train_distill.ipynb).
+
+## How I verify a build
+
+I check move generation, hashing, repetition and incremental evaluation. I also compare the embedded network’s scores with my Python integer reference. For V3 E4 Endgame, I run the following commands with NumPy and python-chess installed.
+
+```powershell
+.\Aegis-V3-E4-Endgame.exe test 4
+.\tests\run_tests.ps1 -Binary (Resolve-Path .\Aegis-V3-E4-Endgame.exe).Path
+python -B nnue/check_net.py --engine .\Aegis-V3-E4-Endgame.exe --embedded --net nn_best_v3.bin --epd tests/sweetspot_50.epd

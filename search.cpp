@@ -25,10 +25,16 @@
 #include "movegen.h"
 #include "movepick.h"
 #include "nnue.h"
+#ifdef AEGIS_SF19
+#include "sf19/bridge.h"
+#endif
 #include "params.h"
 #include "score.h"
 #include "see.h"
 #include "tt.h"
+#ifdef AEGIS_SYZYGY
+#include "syzygy.h"
+#endif
 
 namespace {
 
@@ -36,8 +42,9 @@ namespace {
 // Late-move-reduction tables: how many plies to shave off the search of the Nth move at depth D.
 // Grows with ln(depth) * ln(moveCount): late moves at high depth are reduced the most.
 // ---------------------------------------------------------------------
-int lmrQuiet[64][64];
-int lmrNoisy[64][64];
+constexpr int LMR_SCALE = 1024;
+int lmrQuiet[64][64];   // fixed-point 1/1024 ply
+int lmrNoisy[64][64];   // fixed-point 1/1024 ply
 
 inline int historyBonus(int depth) { return std::min(SP.histBonusMult * depth - SP.histBonusBase, SP.histBonusMax); }
 
@@ -59,8 +66,8 @@ void initSearchTables() {
     for (int d = 1; d < 64; ++d)
         for (int m = 1; m < 64; ++m) {
             const double l = std::log(double(d)) * std::log(double(m));
-            lmrQuiet[d][m] = int(SP.lmrQuietBase / 100.0 + l / (SP.lmrQuietDiv / 100.0));
-            lmrNoisy[d][m] = int(l / (SP.lmrNoisyDiv / 100.0));
+            lmrQuiet[d][m] = int(LMR_SCALE * (SP.lmrQuietBase / 100.0 + l / (SP.lmrQuietDiv / 100.0)));
+            lmrNoisy[d][m] = int(LMR_SCALE * (l / (SP.lmrNoisyDiv / 100.0)));
         }
 }
 namespace { struct TablesInit { TablesInit() { initSearchTables(); } } tablesInit; }
@@ -72,12 +79,12 @@ class Searcher {
 public:
     Searcher(ThreadPool& p, int index)
         : pool(p), id(index), isMain(index == 0), hist(std::make_unique<History>()) {
-        std::memset(corrHist, 0, sizeof(corrHist));
+        clearCorrHist();
     }
 
     void setup(const Position& root, const Limits& lim);
     void iterate();                                   // iterative deepening loop
-    void clear() { hist->clear(); std::memset(corrHist, 0, sizeof(corrHist)); }
+    void clear() { hist->clear(); clearCorrHist(); }
     Move best() const { return rootBest; }
     int  score() const { return lastValue; }
     int  depthDone() const { return completedDepth; }
@@ -95,6 +102,17 @@ private:
     void undoNull()       { pos.unmakeNullMove(); nn.pop(); }
     int  evalPos();                          // NNUE if a network is loaded, else the classical eval
     int  correctedEval(int raw) const;       // raw eval + learned correction for this pawn structure
+#ifdef AEGIS_SYZYGY
+    // WDL is exact immediately after a capture or pawn move. Other clocks
+    // require DTZ, which is only probed at the root.
+    int tableScore(int ply) {
+        if (pos.halfmoveClock() || popcount(pos.pieces()) > Syzygy::maxPieces) return VALUE_NONE;
+        const int score = Syzygy::probeWdl(pos, ply);
+        if (score != VALUE_NONE) ++tbHits;
+        return score;
+    }
+    uint64_t tbHits = 0;
+#endif
 
     void checkLimits();
     void printInfo(int depth, int score) const;
@@ -119,12 +137,31 @@ private:
     bool     stopped = false;                // set when this thread must unwind immediately
     Move     rootBest = MOVE_NONE;
     int      lastValue = 0;                  // score of the last completed iteration
+#ifdef AEGIS_SF19
+    SFBridge::Stack nn;
+#else
     NNUE::AccumulatorStack nn;
+#endif
 
-    // Correction history: how much the search result usually differs from the static eval in a
-    // given pawn structure (in 1/256 centipawn). Added to the raw eval before it is used.
-    static constexpr int CORR_SIZE = 16384;
+    // Correction history: how much the search result usually differs from the static eval for a
+    // given pawn/non-pawn/minor/major piece structure (in 1/64 cp, up to +/-192 cp per table).
+    static constexpr int CORR_SIZE  = 16384;
+    static constexpr int CORR_GRAIN = 64;
+    static constexpr int CORR_MAX_CP = 192;
+    static constexpr int CORR_LIMIT = CORR_MAX_CP * CORR_GRAIN;
     int16_t  corrHist[COLOR_NB][CORR_SIZE];
+    int16_t  nonPawnCorrHist[COLOR_NB][COLOR_NB][CORR_SIZE];
+    int16_t  minorCorrHist[COLOR_NB][CORR_SIZE];
+    int16_t  majorCorrHist[COLOR_NB][CORR_SIZE];
+    void clearCorrHist() {
+        std::memset(corrHist, 0, sizeof(corrHist));
+        std::memset(nonPawnCorrHist, 0, sizeof(nonPawnCorrHist));
+        std::memset(minorCorrHist, 0, sizeof(minorCorrHist));
+        std::memset(majorCorrHist, 0, sizeof(majorCorrHist));
+    }
+    static void updateCorr(int16_t& entry, int diff, int w) {
+        entry = int16_t(std::clamp((int(entry) * (256 - w) + diff * w) / 256, -CORR_LIMIT, CORR_LIMIT));
+    }
     uint64_t rootMoveNodes[SQUARE_NB * SQUARE_NB];   // nodes spent under each root move (time management)
 
     // Triangular principal-variation table: pv[ply][ply..pvLen[ply]) is the best line from `ply`.
@@ -136,6 +173,9 @@ void Searcher::setup(const Position& root, const Limits& lim) {
     pos = root;
     limits = lim;
     nodes = 0;
+#ifdef AEGIS_SYZYGY
+    tbHits = 0;
+#endif
     published.store(0, std::memory_order_relaxed);
     seldepth = 0;
     completedDepth = 0;
@@ -148,6 +188,7 @@ void Searcher::setup(const Position& root, const Limits& lim) {
         e.excluded = MOVE_NONE;
         e.movedPiece = NO_PIECE;
         e.staticEval = VALUE_NONE;
+        e.doubleExtensions = 0;
         e.cont = &hist->contHist[NO_PIECE][0];
     }
 
@@ -160,7 +201,11 @@ void Searcher::setup(const Position& root, const Limits& lim) {
 }
 
 int Searcher::evalPos() {
+#ifdef AEGIS_SF19
+    if (!SFBridge::enabled && !NNUE::isLoaded()) return evaluate(pos);
+#else
     if (!NNUE::isLoaded()) return evaluate(pos);
+#endif
     int v = nn.evaluate(pos);
     v = v * (200 - std::min(pos.halfmoveClock(), 100)) / 200;   // drift toward 0 as the 50-move rule nears
     return std::clamp(v, -MATE_IN_MAX + 1, MATE_IN_MAX - 1);
@@ -168,8 +213,15 @@ int Searcher::evalPos() {
 
 int Searcher::correctedEval(int raw) const {
     if (!SP.useCorrHist) return raw;
-    const int c = corrHist[pos.sideToMove()][pos.pawnKey() & (CORR_SIZE - 1)];
-    return std::clamp(raw + c / 256, -MATE_IN_MAX + 1, MATE_IN_MAX - 1);
+    const Color us = pos.sideToMove();
+    const int p  = corrHist[us][pos.pawnKey() & (CORR_SIZE - 1)];
+    const int nw = nonPawnCorrHist[WHITE][us][pos.nonPawnKey(WHITE) & (CORR_SIZE - 1)];
+    const int nb = nonPawnCorrHist[BLACK][us][pos.nonPawnKey(BLACK) & (CORR_SIZE - 1)];
+    const int mn = minorCorrHist[us][pos.minorKey() & (CORR_SIZE - 1)];
+    const int mj = majorCorrHist[us][pos.majorKey() & (CORR_SIZE - 1)];
+    // Normalized weights sum to 32 (no overshoot). Max correction +/-192 cp.
+    const int corr = (10 * p + 7 * nw + 7 * nb + 4 * mn + 4 * mj) / (32 * CORR_GRAIN);
+    return std::clamp(raw + corr, -MATE_IN_MAX + 1, MATE_IN_MAX - 1);
 }
 
 // Called every 2048 nodes (reading the clock on every node would be slow).
@@ -190,8 +242,9 @@ void Searcher::updateQuietHistories(const StackEntry* ss, Move m, int bonus) {
     const Piece  pc = pos.pieceOn(from_sq(m));
     const Square to = to_sq(m);
     updateHistory(hist->butterfly[us][from_sq(m)][to], bonus);
-    updateHistory((*ss[-1].cont)[pc][to], bonus);     // as a reply to the previous move
-    updateHistory((*ss[-2].cont)[pc][to], bonus);     // as a follow-up to our own last move
+    if (ss[-1].movedPiece != NO_PIECE) updateHistory((*ss[-1].cont)[pc][to], bonus);   // reply to previous move
+    if (ss[-2].movedPiece != NO_PIECE) updateHistory((*ss[-2].cont)[pc][to], bonus);   // follow-up to our last move
+    if (ss[-4].movedPiece != NO_PIECE) updateHistory((*ss[-4].cont)[pc][to], bonus);   // follow-up to 2 turns ago
 }
 
 void Searcher::updateCaptureHistory(Move m, int bonus) {
@@ -239,6 +292,9 @@ int Searcher::qsearch(int alpha, int beta, int ply) {
         generateLegal(pos, l);
         return l.size() ? 0 : -MATE + ply;       // checkmate takes precedence over the 50-move rule
     }
+#ifdef AEGIS_SYZYGY
+    if (const int score = tableScore(ply); score != VALUE_NONE) return score;
+#endif
     if (ply >= MAX_PLY - 1) return inCheck ? 0 : evalPos();
 
     const Key key = pos.key();
@@ -337,6 +393,7 @@ int Searcher::search(int depth, int alpha, int beta, int ply, bool cutNode) {
     const Color us = pos.sideToMove();
     const Move  excluded = ss->excluded;          // non-empty only inside a singular-extension search
     (ss + 1)->excluded = MOVE_NONE;
+    (ss + 1)->doubleExtensions = ss->doubleExtensions;
 
     if (!root) {
         // --- draws ---
@@ -347,6 +404,11 @@ int Searcher::search(int depth, int alpha, int beta, int ply, bool cutNode) {
             generateLegal(pos, l);
             return l.size() ? 0 : -MATE + ply;
         }
+#ifdef AEGIS_SYZYGY
+        if (!excluded) {
+            if (const int score = tableScore(ply); score != VALUE_NONE) return score;
+        }
+#endif
         if (ply >= MAX_PLY - 1) return inCheck ? 0 : evalPos();
 
         // --- mate distance pruning ---
@@ -465,7 +527,7 @@ int Searcher::search(int depth, int alpha, int beta, int ply, bool cutNode) {
     // =================================================================
     // Move loop
     // =================================================================
-    const PieceToHistory* cont[2] = {ss[-1].cont, ss[-2].cont};
+    const PieceToHistory* cont[3] = {ss[-1].cont, ss[-2].cont, ss[-4].cont};
     MovePicker mp(pos, ttMove, hist->killers[ply], *hist, cont);
 
     const int origAlpha = alpha;
@@ -494,9 +556,9 @@ int Searcher::search(int depth, int alpha, int beta, int ply, bool cutNode) {
         // -------------------------------------------------------------
         bool pruneUnlessCheck = false;
         if (!root && !mateSearch && best > -MATE_IN_MAX && hasNonPawnMaterial(pos, us)) {
-            const int r = noisy ? lmrNoisy[std::min(depth, 63)][std::min(moveCount, 63)]
-                                : lmrQuiet[std::min(depth, 63)][std::min(moveCount, 63)];
-            const int lmrDepth = std::max(0, depth - 1 - r);     // roughly the depth this move would get
+            const int rBase = noisy ? lmrNoisy[std::min(depth, 63)][std::min(moveCount, 63)]
+                                    : lmrQuiet[std::min(depth, 63)][std::min(moveCount, 63)];
+            const int lmrDepth = std::max(0, depth - 1 - rBase / LMR_SCALE);     // roughly the depth this move would get
 
             if (noisy) {
                 // SEE pruning: a capture that loses too much material at low depth.
@@ -509,7 +571,7 @@ int Searcher::search(int depth, int alpha, int beta, int ply, bool cutNode) {
                     mp.skipQuiets();
                     pruneUnlessCheck = true;
                 } else if (SP.useHistPrune && lmrDepth <= 5 &&                       // history pruning: this move has failed before
-                           2 * hist->butterfly[us][from_sq(m)][to] + 2 * (*cont[0])[pc][to] + (*cont[1])[pc][to] < -SP.histPruneMult * depth) {
+                           2 * hist->butterfly[us][from_sq(m)][to] + 2 * (*cont[0])[pc][to] + (*cont[1])[pc][to] + (*cont[2])[pc][to] < -SP.histPruneMult * depth) {
                     pruneUnlessCheck = true;
                 } else if (lmrDepth <= 8 && !seeGE(pos, m, -SP.seeQuietMult * lmrDepth)) {        // SEE pruning for quiets
                     pruneUnlessCheck = true;
@@ -531,9 +593,14 @@ int Searcher::search(int depth, int alpha, int beta, int ply, bool cutNode) {
             const int sv = search<false>(sDepth, sBeta - 1, sBeta, ply, cutNode);   // same position, m excluded
             ss->excluded = MOVE_NONE;
             if (stopped) return 0;
-            if (sv < sBeta)             extension = 1;        // singular: extend it
+            if (sv < sBeta) {
+                extension = 1;                                // singular: extend it
+                if (!PV && sv < sBeta - 20 && ss->doubleExtensions <= 6)
+                    extension = 2;                            // doubly singular: extend by 2 (capped per path)
+            }
             else if (sBeta >= beta)     return sBeta;         // multi-cut: even others beat beta, so cut
-            else if (tt.score >= beta)  extension = -1;       // not singular and TT says "fails high": reduce
+            else if (tt.score >= beta)  extension = -2 + PV;  // not singular and TT fails high: stronger negative ext
+            else if (cutNode)           extension = -2;       // not singular at cut node: reduce by 2
         }
         if (inCheck) extension = std::max(extension, 1);      // check extension
 
@@ -543,6 +610,7 @@ int Searcher::search(int depth, int alpha, int beta, int ply, bool cutNode) {
         ss->currentMove = m;
         ss->movedPiece = pc;
         ss->cont = &hist->contHist[pc][to];
+        (ss + 1)->doubleExtensions = ss->doubleExtensions + (extension == 2);
         const uint64_t nodesBefore = nodes;
         doMove(m);
         pool.tt->prefetch(pos.key());
@@ -567,17 +635,17 @@ int Searcher::search(int depth, int alpha, int beta, int ply, bool cutNode) {
         if (depth >= 3 && moveCount > 1) {
             int r = noisy ? lmrNoisy[std::min(depth, 63)][std::min(moveCount, 63)]
                           : lmrQuiet[std::min(depth, 63)][std::min(moveCount, 63)];
-            if (ttPv)      r -= 1;                    // important lines (on the PV now or before): reduce less
-            if (!improving) r += 1;                   // position getting worse: reduce more
-            if (cutNode)   r += 1;                    // expected cut node: one good move is enough
-            if (givesCheck) r -= 1;                   // checks are forcing: reduce less
+            if (ttPv)       r -= LMR_SCALE;           // important lines (on the PV now or before): reduce less
+            if (!improving) r += LMR_SCALE;           // position getting worse: reduce more
+            if (cutNode)    r += LMR_SCALE;           // expected cut node: one good move is enough
+            if (givesCheck) r -= LMR_SCALE;           // checks are forcing: reduce less
             if (!noisy) {
-                if (ttMove && is_capture(ttMove)) r += 1;   // the TT move is a capture, so this quiet is likely worse
-                // history says this move is usually good/bad
-                const int h = 2 * hist->butterfly[us][from_sq(m)][to] + 2 * (*cont[0])[pc][to] + (*cont[1])[pc][to];
-                r -= std::clamp(h / SP.lmrHistDiv, -2, 2);
+                if (ttMove && is_capture(ttMove)) r += LMR_SCALE;   // the TT move is a capture, so this quiet is likely worse
+                // continuous fractional adjustment from history
+                const int h = 2 * hist->butterfly[us][from_sq(m)][to] + 2 * (*cont[0])[pc][to] + (*cont[1])[pc][to] + (*cont[2])[pc][to];
+                r -= std::clamp(h * LMR_SCALE / SP.lmrHistDiv, -2 * LMR_SCALE, 2 * LMR_SCALE);
             }
-            const int d = std::clamp(newDepth - r, 1, newDepth);
+            const int d = std::clamp(newDepth - r / LMR_SCALE, 1, newDepth);
 
             score = -search<false>(d, -alpha - 1, -alpha, ply + 1, true);
             if (score > alpha && d < newDepth)        // the reduction was wrong: look properly
@@ -622,16 +690,24 @@ int Searcher::search(int depth, int alpha, int beta, int ply, bool cutNode) {
         const Bound b = best >= beta ? BOUND_LOWER : (best > origAlpha ? BOUND_EXACT : BOUND_UPPER);
         pool.tt->store(key, bestMove, best, rawEval, depth, b, ply, ttPv);
 
-        // Correction history: learn how far the search result was from the raw static eval in this
-        // pawn structure. Skipped when the result is only a bound that says nothing new
-        // (a fail-high below the eval, a fail-low above it), after captures and for mate scores.
+        // Correction history: learn how far the search result was from the raw static eval across
+        // pawn, per-color non-pawn, minor, and major structures. Skipped when the result is only a
+        // bound that says nothing new relative to the corrected static eval, on captures/promotions,
+        // and for mate scores.
         if (SP.useCorrHist && !inCheck && std::abs(best) < MATE_IN_MAX &&
-            (bestMove == MOVE_NONE || !is_capture(bestMove)) &&
-            !(b == BOUND_LOWER && best <= rawEval) && !(b == BOUND_UPPER && best >= rawEval)) {
-            const int diff = std::clamp(best - rawEval, -64, 64) * 256;
+#ifdef AEGIS_SYZYGY
+            std::abs(best) != Syzygy::WIN &&
+#endif
+            (bestMove == MOVE_NONE || (!is_capture(bestMove) && !is_promotion(bestMove))) &&
+            !(b == BOUND_LOWER && best <= ss->staticEval) &&
+            !(b == BOUND_UPPER && best >= ss->staticEval)) {
+            const int diff = std::clamp(best - rawEval, -CORR_MAX_CP, CORR_MAX_CP) * CORR_GRAIN;
             const int w = std::min(depth + 1, 16);
-            int16_t& c = corrHist[us][pos.pawnKey() & (CORR_SIZE - 1)];
-            c = int16_t(std::clamp((c * (256 - w) + diff * w) / 256, -16384, 16384));
+            updateCorr(corrHist[us][pos.pawnKey() & (CORR_SIZE - 1)], diff, w);
+            updateCorr(nonPawnCorrHist[WHITE][us][pos.nonPawnKey(WHITE) & (CORR_SIZE - 1)], diff, w);
+            updateCorr(nonPawnCorrHist[BLACK][us][pos.nonPawnKey(BLACK) & (CORR_SIZE - 1)], diff, w);
+            updateCorr(minorCorrHist[us][pos.minorKey() & (CORR_SIZE - 1)], diff, w);
+            updateCorr(majorCorrHist[us][pos.majorKey() & (CORR_SIZE - 1)], diff, w);
         }
     }
     return best;
@@ -649,6 +725,9 @@ void Searcher::printInfo(int depth, int score) const {
               << " nodes " << total
               << " nps " << (total * 1000 / std::max<int64_t>(1, ms))
               << " hashfull " << pool.tt->hashfull()
+#ifdef AEGIS_SYZYGY
+              << " tbhits " << tbHits
+#endif
               << " time " << ms << " pv";
     for (int i = 0; i < pvLen[0]; ++i) std::cout << ' ' << moveToUci(pv[0][i]);
     std::cout << std::endl;
@@ -813,6 +892,25 @@ void ThreadPool::go(const Position& root, const Limits& lim) {
         return;
     }
 
+#ifdef AEGIS_SYZYGY
+    // Fathom root probing is single-threaded. Always validate its chosen
+    // move against our legal list and fall back to search on missing data.
+    const auto tb = Syzygy::probeRoot(root, rootMoves);
+    if (tb.move != MOVE_NONE) {
+        lastBest = tb.move;
+        lastScore = tb.score;
+        lastDepth = 0;
+        if (!silent) {
+            std::cout << "info string Syzygy " << (tb.score > 0 ? "win" : tb.score < 0 ? "loss" : "draw")
+                      << " DTZ " << tb.dtz << "\ninfo depth 0 score " << scoreToUci(tb.score)
+                      << " nodes 1 tbhits 1 time " << elapsedMs() << " pv " << moveToUci(tb.move) << std::endl;
+            while (limits.infinite && !uciStop.load(std::memory_order_relaxed))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::cout << "bestmove " << moveToUci(lastBest) << std::endl;
+        }
+        return;
+    }
+#endif
     for (auto& s : searchers) s->setup(root, limits);
 
     // Lazy SMP: helpers run the same iterative deepening on their own copy of the position;

@@ -185,8 +185,22 @@ void Position::setFen(const std::string& fen) {
     fullmove = fm;
     st[0].key = computeKey();
     st[0].pawnKey = 0;
-    for (int s = 0; s < SQUARE_NB; ++s)
-        if (type_of(board[s]) == PAWN) st[0].pawnKey ^= Zobrist::psq[board[s]][s];
+    st[0].nonPawnKey[WHITE] = st[0].nonPawnKey[BLACK] = 0;
+    st[0].minorKey = 0;
+    st[0].majorKey = 0;
+    for (int s = 0; s < SQUARE_NB; ++s) {
+        const Piece p = board[s];
+        if (p == NO_PIECE) continue;
+        const Key zk = Zobrist::psq[p][s];
+        const PieceType pt = type_of(p);
+        if (pt == PAWN) {
+            st[0].pawnKey ^= zk;
+        } else {
+            st[0].nonPawnKey[color_of(p)] ^= zk;
+            if (pt == KNIGHT || pt == BISHOP || pt == KING) st[0].minorKey ^= zk;
+            if (pt == ROOK   || pt == QUEEN  || pt == KING) st[0].majorKey ^= zk;
+        }
+    }
     st[0].checkers = attackersTo(kingSquare(stm), occupied) & pieces(~stm);
     st[0].pinned = pinnedFor(stm);
 }
@@ -276,6 +290,21 @@ void Position::makeMove(Move m) {
     const PieceType pt = type_of(pc);
     Key k = prev.key;
     Key pk = prev.pawnKey;      // pawn-structure hash, updated alongside k
+    Key npk[COLOR_NB] = {prev.nonPawnKey[WHITE], prev.nonPawnKey[BLACK]};
+    Key mink = prev.minorKey;
+    Key majk = prev.majorKey;
+    auto toggleKey = [&](Piece p, Square s) {
+        const Key zk = Zobrist::psq[p][s];
+        k ^= zk;
+        const PieceType pt = type_of(p);
+        if (pt == PAWN) {
+            pk ^= zk;
+        } else {
+            npk[color_of(p)] ^= zk;
+            if (pt == KNIGHT || pt == BISHOP || pt == KING) mink ^= zk;
+            if (pt == ROOK   || pt == QUEEN  || pt == KING) majk ^= zk;
+        }
+    };
 
     // 1) The old en-passant square expires after any move.
     if (n.ep != SQ_NONE) { k ^= Zobrist::ep[file_of(n.ep)]; n.ep = SQ_NONE; }
@@ -296,15 +325,13 @@ void Position::makeMove(Move m) {
         Square capSq = to - pawn_push(us);   // victim is behind the destination square
         n.captured = board[capSq];
         removePiece(capSq);
-        k ^= Zobrist::psq[n.captured][capSq];
-        pk ^= Zobrist::psq[n.captured][capSq];      // (en passant always captures a pawn)
+        toggleKey(n.captured, capSq);        // (en passant always captures a pawn)
         markDirty(n.captured, capSq, -1);
         n.halfmove = 0;
     } else if (is_capture(m)) {
         n.captured = board[to];
         removePiece(to);
-        k ^= Zobrist::psq[n.captured][to];
-        if (type_of(n.captured) == PAWN) pk ^= Zobrist::psq[n.captured][to];
+        toggleKey(n.captured, to);
         markDirty(n.captured, to, -1);
         n.halfmove = 0;
     }
@@ -314,14 +341,14 @@ void Position::makeMove(Move m) {
         Piece promo = make_piece(us, promotion_type(m));
         removePiece(from);
         putPiece(promo, to);
-        k ^= Zobrist::psq[pc][from] ^ Zobrist::psq[promo][to];
-        pk ^= Zobrist::psq[pc][from];                // the pawn leaves the structure
+        toggleKey(pc, from);            // the pawn leaves the structure
+        toggleKey(promo, to);           // ... and the promoted piece joins non-pawn/minor/major keys
         markDirty(pc, from, -1);        // the pawn disappears ...
         markDirty(promo, -1, to);       // ... and the new piece appears
     } else {
         movePiece(from, to);
-        k ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
-        if (pt == PAWN) pk ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+        toggleKey(pc, from);
+        toggleKey(pc, to);
         markDirty(pc, from, to);
     }
 
@@ -333,7 +360,8 @@ void Position::makeMove(Move m) {
         Square rookTo   = make_square(kingSide ? 5 : 3, r);
         Piece  rook = make_piece(us, ROOK);
         movePiece(rookFrom, rookTo);
-        k ^= Zobrist::psq[rook][rookFrom] ^ Zobrist::psq[rook][rookTo];
+        toggleKey(rook, rookFrom);
+        toggleKey(rook, rookTo);
         markDirty(rook, rookFrom, rookTo);
     }
 
@@ -361,6 +389,10 @@ void Position::makeMove(Move m) {
     if (us == BLACK) ++fullmove;
     n.key = k;
     n.pawnKey = pk;
+    n.nonPawnKey[WHITE] = npk[WHITE];
+    n.nonPawnKey[BLACK] = npk[BLACK];
+    n.minorKey = mink;
+    n.majorKey = majk;
 
     // 8) Precompute check / pin info for the NEW side to move (used by movegen + isLegal).
     n.checkers = attackersTo(kingSquare(them), occupied) & pieces(us);

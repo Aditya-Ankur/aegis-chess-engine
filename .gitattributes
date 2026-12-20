@@ -1,0 +1,2 @@
+syzygy/*.rtbw binary -delta
+syzygy/*.rtbz binary -delta

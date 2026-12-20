@@ -1,0 +1,33 @@
+{
+  "file": "lc0_t80_23m.bin",
+  "format": "Aegis 32-byte training records, little endian",
+  "records": 22852300,
+  "bytes": 731273600,
+  "sha256": "c997dd51b4a10b0091da36920651cbadf7d06916e97acc29466147c96c3dcbdb",
+  "source": "Leela Chess Zero T80 self-play, converted and filtered by linrock",
+  "repository": "https://huggingface.co/datasets/linrock/test80-2024/tree/d444ef180d51afc807bfc9436ad3c86a7a04e693",
+  "sampling": "First 33000000 compressed bytes per file, only complete BINP blocks. First eligible records up to each monthly quota. No deduplication.",
+  "files": [
+    {
+      "name": "test80-2024-04-apr-2tb7p.min-v2.v6.binpack.zst",
+      "raw": 14425966,
+      "kept": 7617433
+    },
+    {
+      "name": "test80-2024-05-may-2tb7p.min-v2.v6.binpack.zst",
+      "raw": 14424425,
+      "kept": 7617433
+    },
+    {
+      "name": "test80-2024-06-jun-2tb7p.min-v2.v6.binpack.zst",
+      "raw": 14415846,
+      "kept": 7617434
+    }
+  ],
+  "reader": "https://github.com/official-stockfish/nnue-pytorch/tree/4582ecc6542b10e603db24b5c930abc2018e6271/data_loader/cpp/lib",
+  "filter": "Binpack ply >= 8, absolute score < 3000, side to move out of check, recorded move neither capture nor promotion. Excludes skip markers.",
+  "labels": "Source scores preserved in original units. Scores and game results converted from side to move to White perspective.",
+  "white_wins": 4508909,
+  "draws": 14271854,
+  "black_wins": 4071537
+}
